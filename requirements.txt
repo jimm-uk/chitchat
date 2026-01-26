@@ -1,0 +1,4 @@
+# Python version 3.12+
+openai
+python-dotenv
+rich

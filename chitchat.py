@@ -1,17 +1,38 @@
+"""
+A simple chat application that uses OpenAI's API to interact with language models.
+It supports thread management (new, load, list, delete) and maintains conversation history.
+The application uses SQLite for persistent storage of chat threads and implements
+a summarization mechanism to maintain context in long conversations.
+
+- Streaming responses for real-time interaction
+- Markdown rendering for formatted output
+- Automatic summarization of conversation history
+
+Author: Jim Morrish
+License: MIT
+"""
+
 import os
 import json
 import sqlite3
 from datetime import datetime
 from openai import OpenAI
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.markdown import Markdown
 
 # --- CONFIGURATION ---
-BASE_URL = "http://localhost:1234/v1"
+load_dotenv()  # load .env file if present
+
+BASE_URL = os.getenv("BASE_URL", "http://localhost:1234/v1")
 DB_FILE = f"{os.path.splitext(__file__)[0]}.db"
-print(f"DB_FILE: {DB_FILE}")
 MAX_BUFFER = 6
 SUMMARIZE_THRESHOLD = 8
+MODEL_NAME = os.getenv("MODEL_NAME", "google/gemma-3-1b")
+API_KEY = os.getenv("API_KEY", "lm-studio")
 
-client = OpenAI(base_url=BASE_URL, api_key="lm-studio")
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
+console = Console()  # Rich console for output
 
 def init_db():
     """Create threads table if it doesn't exist."""
@@ -63,14 +84,14 @@ def delete_thread(thread_id):
     conn.close()
 
 def get_summary(history):
-    print("\n[System: Updating long-term memory...]")
+    console.print("\n[System: Updating long-term memory...]", style="dim")
     combined_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
     try:
         response = client.chat.completions.create(
-            model="qwen/qwen2.5-coder-14b",
+            model="MODEL_NAME",
             messages=[{"role": "system", "content": "Summarise this chat history into concise bullet points of facts:"},
                       {"role": "user", "content": combined_text}],
-            temperature=0.3,
+            temperature=0.8, # TODO: make this configurable
         )
         return response.choices[0].message.content
     except Exception:
@@ -84,21 +105,21 @@ chat_summary = "No previous history."
 message_buffer = []
 system_prompt = "You are a helpful assistant."
 
-print("--- Chat Started ---")
+console.print("--- Chat Started ---", style="bold green")
 commands="Commands: /new <name>, /load <id>, /list, /quit, /clear, /rm <name>"
-print(commands)
+console.print(commands, style="dim")
 
 while True:
-    user_input = input("\nYou: ")
+    user_input = console.input("\n[bold cyan]You:[/bold cyan] ")
     
     if user_input.lower() == "/quit":
         if current_thread_id:
             save_thread(current_thread_id, thread_name, chat_summary, message_buffer)
-        print("Goodbye!")
+        console.print("Goodbye!", style="bold green")
         break
     
     if user_input.lower() == "/help" or user_input.lower() == "/?":
-        print(commands)
+        console.print(commands, Style="dim")
         continue
     
     if user_input.lower().startswith("/new "):
@@ -106,7 +127,7 @@ while True:
         current_thread_id = None
         chat_summary = "No previous history."
         message_buffer = []
-        print(f"Started new thread: {thread_name}")
+        console.print(f"Started new thread: {thread_name}", style="green")
         continue
     
     if user_input.lower().startswith("/load "):
@@ -115,21 +136,21 @@ while True:
             thread_name, chat_summary, message_buffer = load_thread(tid)
             if thread_name:
                 current_thread_id = tid
-                print(f"Loaded: {thread_name}")
+                console.print(f"Loaded: {thread_name}", style="green")
             else:
-                print("Thread not found.")
+                console.print("Thread not found.", style="red")
         except ValueError:
-            print("Usage: /load <thread_id>")
+            console.print("Usage: /load <thread_id>", style="yellow")
         continue
     
     if user_input.lower() == "/list":
         threads = list_threads()
         if threads:
-            print("\nThreads:")
+            console.print("\nThreads:", style="bold")
             for tid, name, updated in threads:
-                print(f"  [{tid}] {name} (updated: {updated[:16]})")
+                console.print(f"  [{tid}] {name} (updated: {updated[:16]})")
         else:
-            print("No threads saved.")
+            console.print("No threads saved.", style="dim")
         continue
     
     if user_input.lower() == "/clear":
@@ -137,7 +158,7 @@ while True:
         message_buffer = []
         current_thread_id = None
         thread_name = None
-        print("Memory cleared.")
+        console.print("Memory cleared.", style="yellow")
         continue
 
     if user_input.lower().startswith("/rm "):
@@ -149,9 +170,9 @@ while True:
                 thread_name = None
                 chat_summary = "No previous history."
                 message_buffer = []
-            print(f"Thread {tid} deleted.")
+            console.print(f"Thread {tid} deleted.", style="yellow")
         except ValueError:
-            print("Usage: /rm <thread_id>")
+            console.print("Usage: /rm <thread_id>", style="yellow")
         continue
 
     message_buffer.append({"role": "user", "content": user_input})
@@ -162,19 +183,19 @@ while True:
 
     try:
         response = client.chat.completions.create(
-            model="qwen/qwen2.5-coder-14b",
+            model=MODEL_NAME,
             messages=current_payload,
             stream=True
         )
 
-        print("Assistant: ", end="", flush=True)
+        console.print("\n[bold magenta]Assistant:[/bold Magenta]\n", end="")
         ai_response = ""
         for chunk in response:
             if chunk.choices[0].delta.content:
                 content = chunk.choices[0].delta.content
-                print(content, end="", flush=True)
                 ai_response += content
-        print()
+        # Render markdown with rich
+        console.print(Markdown(ai_response))
 
         message_buffer.append({"role": "assistant", "content": ai_response})
 
@@ -187,4 +208,4 @@ while True:
             current_thread_id = save_thread(current_thread_id, thread_name, chat_summary, message_buffer)
 
     except Exception as e:
-        print(f"\n[Error]: {e}")
+        console.print(f"\n[Error]: {e}", style="bold red")
