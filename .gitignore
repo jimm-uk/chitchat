@@ -1,0 +1,9 @@
+.env
+.git/
+.venv/
+archive/
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
