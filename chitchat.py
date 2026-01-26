@@ -29,6 +29,7 @@ DB_FILE = f"{os.path.splitext(__file__)[0]}.db"
 MAX_BUFFER = 6
 SUMMARIZE_THRESHOLD = 8
 MODEL_NAME = os.getenv("MODEL_NAME", "google/gemma-3-1b")
+MODEL_TEMP = os.getenv("MODEL_TEMP", 0.8)
 API_KEY = os.getenv("API_KEY", "lm-studio")
 
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
@@ -88,10 +89,10 @@ def get_summary(history):
     combined_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
     try:
         response = client.chat.completions.create(
-            model="MODEL_NAME",
+            model=MODEL_NAME,
             messages=[{"role": "system", "content": "Summarise this chat history into concise bullet points of facts:"},
                       {"role": "user", "content": combined_text}],
-            temperature=0.8, # TODO: make this configurable
+            temperature=MODEL_TEMP,
         )
         return response.choices[0].message.content
     except Exception:
