@@ -2,6 +2,7 @@
 .git/
 .venv/
 archive/
+chitchat.db
 .idea/
 .vscode/
 *.swp
