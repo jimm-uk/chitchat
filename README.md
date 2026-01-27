@@ -4,6 +4,8 @@ A simple and colourful command-line interface for interacting with the OpenAI AP
 
 Converts Markdown into colourful text and supports syntax highlighting using the excellent Rich Python library (https://github.com/Textualize/rich).
 
+Currently tested on MacOS only!
+
 ## Features
 
 - Easy-to-use interface for chatting with OpenAI models
