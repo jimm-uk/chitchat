@@ -15,7 +15,8 @@ Converts Markdown into colourful text and supports syntax highlighting using the
 
 1. Clone the repository
 2. Install the required dependencies using `pip install -r requirements.txt`
-3. Set up your OpenAI API key in the `.env` file
+3. Set up your URL and OpenAI API key in the `.env` file
+    e.g. LM Studio BASE_URL=http://localhost:1234/v1
 
 ## Usage
 
@@ -24,7 +25,7 @@ Converts Markdown into colourful text and supports syntax highlighting using the
 
 ## Commands
 
-- `/new`: Start a new conversation thread
+- `/new <thread_name>`: Start a new conversation thread
 - `/list`: List all conversation threads
 - `/load <thread_id>`: Load a specific conversation thread
 - `/delete <thread_id>`: Delete a specific conversation thread
@@ -33,13 +34,14 @@ Converts Markdown into colourful text and supports syntax highlighting using the
 
 ## Configuration (.env file)
 
-- `OPENAI_API_KEY`: Your OpenAI API key
-- `DEFAULT_MODEL`: The default OpenAI model to use
-- `MAX_MESSAGES`: The maximum number of messages to keep in memory
+- `BASE_URL`: The base API URL (default: http://localhost:1234/v1)
+- `MODEL_NAME`: The model to use (i.e. google/gemma-3-1b)
+- `API_KEY`: (default: lm-studio)
+- `MODEL_TEMP`: The model temperature (default: 0.8)
 
 ## Contributing
 
-Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+For any changes, please open an issue first to discuss what you would like to change.
 
 ## License
 

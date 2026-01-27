@@ -12,12 +12,13 @@ Author: Jim Morrish
 License: MIT
 """
 
-import os
 import json
+import os
 import sqlite3
 from datetime import datetime
-from openai import OpenAI
+
 from dotenv import load_dotenv
+from openai import OpenAI
 from rich.console import Console
 from rich.markdown import Markdown
 
@@ -29,53 +30,66 @@ DB_FILE = f"{os.path.splitext(__file__)[0]}.db"
 MAX_BUFFER = 6
 SUMMARIZE_THRESHOLD = 8
 MODEL_NAME = os.getenv("MODEL_NAME", "google/gemma-3-1b")
-MODEL_TEMP = os.getenv("MODEL_TEMP", 0.8)
+MODEL_TEMP = float(os.getenv("MODEL_TEMP", 0.8))
 API_KEY = os.getenv("API_KEY", "lm-studio")
 
 client = OpenAI(base_url=BASE_URL, api_key=API_KEY)
 console = Console()  # Rich console for output
 
+
 def init_db():
     """Create threads table if it doesn't exist."""
     conn = sqlite3.connect(DB_FILE)
-    conn.execute('''CREATE TABLE IF NOT EXISTS threads
+    conn.execute("""CREATE TABLE IF NOT EXISTS threads
                     (id INTEGER PRIMARY KEY AUTOINCREMENT,
                      name TEXT,
                      summary TEXT,
                      buffer TEXT,
-                     updated TEXT)''')
+                     updated TEXT)""")
     conn.commit()
     conn.close()
+
 
 def save_thread(thread_id, name, summary, buffer):
     """Save or update a thread."""
     conn = sqlite3.connect(DB_FILE)
     if thread_id is None:
-        conn.execute("INSERT INTO threads (name, summary, buffer, updated) VALUES (?, ?, ?, ?)",
-                     (name, summary, json.dumps(buffer), datetime.now().isoformat()))
+        conn.execute(
+            "INSERT INTO threads (name, summary, buffer, updated) VALUES (?, ?, ?, ?)",
+            (name, summary, json.dumps(buffer), datetime.now().isoformat()),
+        )
         thread_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     else:
-        conn.execute("UPDATE threads SET summary=?, buffer=?, updated=? WHERE id=?",
-                     (summary, json.dumps(buffer), datetime.now().isoformat(), thread_id))
+        conn.execute(
+            "UPDATE threads SET summary=?, buffer=?, updated=? WHERE id=?",
+            (summary, json.dumps(buffer), datetime.now().isoformat(), thread_id),
+        )
     conn.commit()
     conn.close()
     return thread_id
 
+
 def load_thread(thread_id):
     """Load a thread by ID."""
     conn = sqlite3.connect(DB_FILE)
-    row = conn.execute("SELECT name, summary, buffer FROM threads WHERE id=?", (thread_id,)).fetchone()
+    row = conn.execute(
+        "SELECT name, summary, buffer FROM threads WHERE id=?", (thread_id,)
+    ).fetchone()
     conn.close()
     if row:
         return row[0], row[1], json.loads(row[2])
     return None, "No previous history.", []
 
+
 def list_threads():
     """Show all threads."""
     conn = sqlite3.connect(DB_FILE)
-    rows = conn.execute("SELECT id, name, updated FROM threads ORDER BY updated DESC").fetchall()
+    rows = conn.execute(
+        "SELECT id, name, updated FROM threads ORDER BY updated DESC"
+    ).fetchall()
     conn.close()
     return rows
+
 
 def delete_thread(thread_id):
     """Delete a thread by ID."""
@@ -84,19 +98,26 @@ def delete_thread(thread_id):
     conn.commit()
     conn.close()
 
+
 def get_summary(history):
     console.print("\n[System: Updating long-term memory...]", style="dim")
     combined_text = "\n".join([f"{m['role']}: {m['content']}" for m in history])
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
-            messages=[{"role": "system", "content": "Summarise this chat history into concise bullet points of facts:"},
-                      {"role": "user", "content": combined_text}],
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Summarise this chat history into concise bullet points of facts:",
+                },
+                {"role": "user", "content": combined_text},
+            ],
             temperature=MODEL_TEMP,
         )
         return response.choices[0].message.content
     except Exception:
         return "Summary update failed."
+
 
 # --- INITIALIZE ---
 init_db()
@@ -107,30 +128,33 @@ message_buffer = []
 system_prompt = "You are a helpful assistant."
 
 console.print("--- Chat Started ---", style="bold green")
-commands="Commands: /new <name>, /load <id>, /list, /quit, /clear, /rm <name>"
+commands = "Commands: /new <name>, /load <id>, /list, /quit, /clear, /rm <name>"
 console.print(commands, style="dim")
 
 while True:
     user_input = console.input("\n[bold cyan]You:[/bold cyan] ")
-    
+
     if user_input.lower() == "/quit":
         if current_thread_id:
             save_thread(current_thread_id, thread_name, chat_summary, message_buffer)
         console.print("Goodbye!", style="bold green")
         break
-    
+
     if user_input.lower() == "/help" or user_input.lower() == "/?":
-        console.print(commands, Style="dim")
+        console.print(commands, style="dim")
         continue
-    
+
     if user_input.lower().startswith("/new "):
-        thread_name = user_input[5:].strip() or f"Thread {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        thread_name = (
+            user_input[5:].strip()
+            or f"Thread {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        )
         current_thread_id = None
         chat_summary = "No previous history."
         message_buffer = []
         console.print(f"Started new thread: {thread_name}", style="green")
         continue
-    
+
     if user_input.lower().startswith("/load "):
         try:
             tid = int(user_input[6:].strip())
@@ -143,7 +167,7 @@ while True:
         except ValueError:
             console.print("Usage: /load <thread_id>", style="yellow")
         continue
-    
+
     if user_input.lower() == "/list":
         threads = list_threads()
         if threads:
@@ -153,7 +177,7 @@ while True:
         else:
             console.print("No threads saved.", style="dim")
         continue
-    
+
     if user_input.lower() == "/clear":
         chat_summary = "No previous history."
         message_buffer = []
@@ -179,14 +203,17 @@ while True:
     message_buffer.append({"role": "user", "content": user_input})
 
     current_payload = [
-        {"role": "system", "content": f"{system_prompt} Key facts from past: {chat_summary}"}
+        {
+            "role": "system",
+            "content": f"{system_prompt} Key facts from past: {chat_summary}",
+        }
     ] + message_buffer
 
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
             messages=current_payload,
-            stream=True
+            stream=True,  # current_payload type: ignore
         )
 
         console.print("\n[bold magenta]Assistant:[/bold Magenta]\n", end="")
@@ -204,9 +231,11 @@ while True:
             to_summarize = message_buffer[:4]
             chat_summary = get_summary(to_summarize)
             message_buffer = message_buffer[4:]
-        
+
         if current_thread_id or thread_name:
-            current_thread_id = save_thread(current_thread_id, thread_name, chat_summary, message_buffer)
+            current_thread_id = save_thread(
+                current_thread_id, thread_name, chat_summary, message_buffer
+            )
 
     except Exception as e:
         console.print(f"\n[Error]: {e}", style="bold red")
