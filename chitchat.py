@@ -14,6 +14,7 @@ License: MIT
 
 import json
 import os
+import readline
 import sqlite3
 from datetime import datetime
 
@@ -132,7 +133,7 @@ commands = "Commands: /new <name>, /load <id>, /list, /quit, /clear, /rm <name>"
 console.print(commands, style="dim")
 
 while True:
-    user_input = console.input("\n[bold cyan]You:[/bold cyan] ")
+    user_input = input("\n\033[1;36mYou:\033[0m ")
 
     if user_input.lower() == "/quit":
         if current_thread_id:
