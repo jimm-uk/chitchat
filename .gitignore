@@ -8,3 +8,6 @@ chitchat.db
 *.swp
 *.swo
 .DS_Store
+*.log
+__pycache__
+chitchat-mlx.log
