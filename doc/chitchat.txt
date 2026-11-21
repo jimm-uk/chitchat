@@ -160,13 +160,19 @@ message starts the server if it isn't running; the status line shows
 "loading model…" meanwhile, and Ctrl-C cancels. Stopping a reply with Ctrl-C
 leaves the model loaded.
 
-  :CCServer                 is it up, and who started it?
+  :CCServer                 what's loaded, and when it unloads
   :CCServer start [name]    start it now
   :CCServer stop            stop it whenever you want the memory back
 
+One server is shared by every chitchat session: other Vim windows, the
+terminal chat and one-shot questions in the shell. It keeps the model loaded
+after you leave Vim, so the next question starts in a fraction of a second,
+and stops by itself once it's been idle MLX_IDLE minutes (15). Set
+MLX_IDLE=0 to stop it when the session that started it ends instead.
+
 Switching local models loads the new one on your next message, freeing the
-old one first. chitchat stops the server it started when you :CCQuit or
-leave Vim. A server started some other way is used, but left running.
+old one first. A server started some other way (e.g. mlx_lm.server) is used,
+but left running.
 
 Ollama and LM Studio can be just as hands-off: set SERVER_START in your
 config (e.g. "ollama serve", or "lms server start" with SERVER_STOP=lms
@@ -245,7 +251,9 @@ If you already have a :CC... command, yours is kept.
                                                         *:ChitChatStop*
 :ChitChatStop           Stop a reply, or a model that's loading.
                                                         *:ChitChatQuit*
-:ChitChatQuit           Stop chitchat (and its server) and close the bar.
+:ChitChatQuit           Stop chitchat and close the bar. The local server
+                        stays loaded for other sessions until it's idle;
+                        :CCServer stop frees its memory now.
 
 Mappings ~
   <Leader>ai   switch between your file and the bar; with a selection,

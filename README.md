@@ -1,6 +1,6 @@
 # chitchat
 
-A small, friendly chat for your terminal, and a chat bar for Vim that can see the file you're working on.
+A chat bar for Vim that can see the file you're working on, and a small, friendly chat for your terminal, for quick questions.
 
 Use a model on your own Mac (MLX), any OpenAI-compatible server such as Ollama, or a cloud service such as OpenRouter. Replies stream in as formatted Markdown, and conversations can be saved and picked up later.
 
@@ -23,7 +23,7 @@ chitchat "what's the tar flag for gzip?"
 git diff | chitchat "summarise this"
 ```
 
-If a model server is already running (say, the one Vim started), chitchat uses it. Otherwise it starts one and stops it again afterwards. Piped into another command, chitchat prints plain text and sends its own messages to stderr.
+It uses the same model server as Vim, so if the model is already loaded, the answer starts in a fraction of a second. Piped into another command, chitchat prints plain text and sends its own messages to stderr.
 
 Everything personal stays out of the repo:
 
@@ -48,7 +48,7 @@ MLX_MODEL=gemma-3-1b-it-qat-4bit
 
 chitchat runs its own small server for this (`chitchat_serve.py`). The Vim bar, the terminal chat and quick questions all share it, so the model loads once, the first time you ask something. After that, answers start in about 0.2 seconds, even with a file attached, because each turn only processes what's new. The model stays loaded until nothing has used it for 15 minutes (`MLX_IDLE`). `/server` shows what's loaded and when it unloads. Need the memory back sooner? `/server stop` frees it, and your next message loads the model again.
 
-This needs `./install.sh --mlx` and models in MLX format (GGUF won't load). For a model that's quick and light on memory, choose a mixture-of-experts one, such as `Qwen3-Coder-30B-A3B` (A3B: only 3B of its 30B parameters work on each word).
+This needs `./install.sh --mlx` and models in MLX format (GGUF won't load). For a model that's quick and light on memory, choose a mixture-of-experts one: "A3B" means only 3B of its parameters work on each word. On a 64 GB Mac, `Qwen3.6-35B-A3B-MLX-4bit` is a good everyday choice. It needs about 19 GB, was the fastest in my tests, and wrote code as well as the 6-bit version.
 
 **Ollama, or LM Studio without its window.** Set `SERVER_START`, and chitchat runs it whenever the server isn't answering:
 
@@ -81,7 +81,7 @@ Found an old `API_KEY` line in a config file? chitchat won't use it. Next time y
 
 A chat bar opens along the bottom of the window. With every message, the model sees the file you're editing (with line numbers), so it can explain, review or fix it with you. Files that may hold secrets, such as `.env`, keys or anything in `~/.ssh`, are never sent whole; select lines to share just those.
 
-`install.sh` sets it up for you. You need Vim 8.2 or later (not Neovim), and Vim 9 for the hints.
+`install.sh` sets it up for you. You need Vim 8.2 or later (not Neovim), and Vim 9 for the hints beside code blocks.
 
 | | |
 |---|---|
@@ -112,7 +112,7 @@ Anything you copy also goes to the clipboard, ready for Cmd-V elsewhere.
 |---|---|
 | `/model [name]` | show the model, or switch to another |
 | `/models [filter]` | list the models on `BASE_URL` |
-| `/server [start\|stop]` | check, start or stop the local model |
+| `/server [start\|stop]` | see what's loaded and when it unloads; start or stop it |
 | `/key [status\|forget]` | save, check or remove your API key |
 | `/new <name>` | start a conversation that's saved |
 | `/list` · `/load <id>` · `/rm <id>` | see, resume or delete saved conversations |

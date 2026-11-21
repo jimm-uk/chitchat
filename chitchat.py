@@ -1,12 +1,7 @@
 """
-A simple chat application that uses OpenAI's API to interact with language models.
-It supports thread management (new, load, list, delete) and maintains conversation history.
-The application uses SQLite for persistent storage of chat threads and implements
-a summarization mechanism to maintain context in long conversations.
-
-- Streaming responses rendered live as Markdown
-- Markdown rendering for formatted output
-- Automatic summarization of conversation history
+chitchat in the terminal: a chat with a local or cloud model, with replies
+streamed as Markdown. Conversations can be saved (/new, /load, /list), and
+long ones are summarised as they go, so the model keeps track.
 
 The engine lives in chitchat_core.py; the Vim plugin (plugin/, autoload/) uses it too.
 
