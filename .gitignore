@@ -1,13 +1,27 @@
+# Your settings, conversations and logs. install.sh moves them out of the repo
+# (to ~/.config, ~/.local/share and ~/.local/state); these catch older copies.
 .env
-.git/
+.env.*
+config.env
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# Python and Vim
 .venv/
-archive/
-chitchat.db
-.idea/
-.vscode/
+__pycache__/
+doc/tags
 *.swp
 *.swo
+
+# Editors, tools and the OS
+.claude/
+.idea/
+.vscode/
 .DS_Store
-*.log
-__pycache__
-chitchat-mlx.log
+
+# Scratch
+archive/
+test.txt

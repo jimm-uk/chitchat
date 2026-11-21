@@ -1,0 +1,958 @@
+"""
+Shared engine for chitchat: configuration, the optional local MLX server,
+SQLite thread storage, the rolling summary and streaming replies.
+
+Used by chitchat.py (terminal chat) and chitchat_vim.py (the Vim plugin backend).
+
+Author: Jim Morrish
+License: MIT
+"""
+
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from urllib.parse import urlparse
+
+from dotenv import dotenv_values, load_dotenv
+from openai import OpenAI
+from openai.types.chat import ChatCompletionMessageParam
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+# --- WHERE THINGS LIVE ---
+# The XDG locations most terminal tools use: settings in ~/.config/chitchat,
+# conversations in ~/.local/share/chitchat, logs in ~/.local/state/chitchat.
+def _xdg(var, default):
+    return os.path.join(os.path.expanduser(os.getenv(var) or default), "chitchat")
+
+
+CONFIG_DIR = _xdg("XDG_CONFIG_HOME", "~/.config")
+DATA_DIR = _xdg("XDG_DATA_HOME", "~/.local/share")
+STATE_DIR = _xdg("XDG_STATE_HOME", "~/.local/state")
+CONFIG_FILE = os.path.expanduser(os.getenv("CHITCHAT_CONFIG") or os.path.join(CONFIG_DIR, "config.env"))
+LEGACY_ENV = os.path.join(HERE, ".env")         # before install.sh: next to chitchat.py
+LEGACY_DB = os.path.join(HERE, "chitchat.db")
+
+# --- CONFIGURATION ---
+# The environment wins, then CONFIG_FILE, then an old .env next to chitchat.py.
+load_dotenv(CONFIG_FILE)
+load_dotenv(LEGACY_ENV)
+# Secrets live only in the Keychain. An API_KEY in a config file is never used
+# (see plaintext_keys), and kept out of what the servers we start inherit.
+os.environ.pop("API_KEY", None)
+
+BASE_URL = os.getenv("BASE_URL", "http://localhost:1234/v1")
+DB_FILE = os.path.expanduser(os.getenv("CHITCHAT_DB") or (
+    LEGACY_DB if os.path.exists(LEGACY_DB) and not os.path.exists(os.path.join(DATA_DIR, "chitchat.db"))
+    else os.path.join(DATA_DIR, "chitchat.db")))
+SUMMARIZE_THRESHOLD = 8
+MODEL_NAME = os.getenv("MODEL_NAME", "google/gemma-3-1b")
+MODEL_TEMP = float(os.getenv("MODEL_TEMP", 0.8))
+KEYCHAIN_SERVICE = "chitchat"
+
+# Local MLX server. Set MLX_MODEL to a model folder, or a folder name under
+# MLX_MODELS_ROOT, and chitchat starts the server if it isn't up. Its own server
+# (chitchat_serve.py) is shared by every session and stays loaded until it's
+# been idle MLX_IDLE minutes (0: stop it when the session that started it
+# ends). MLX_SERVER=mlx_lm uses mlx_lm.server (via mlx_serve.py) instead.
+MLX_MODEL = os.getenv("MLX_MODEL")
+MLX_SERVER = os.getenv("MLX_SERVER", "chitchat").lower()
+MLX_IDLE = float(os.getenv("MLX_IDLE", 15))
+MLX_PORT = int(os.getenv("MLX_PORT", 8080))
+MLX_MODELS_ROOT = os.path.expanduser(os.getenv("MLX_MODELS_ROOT", "~/models"))
+MLX_PYTHON = os.getenv("MLX_PYTHON")  # interpreter with mlx-lm installed
+MLX_LOG = os.path.join(STATE_DIR, "mlx.log")
+
+# Any other server on a local BASE_URL (Ollama, LM Studio...): the command that
+# starts it, run when it isn't answering, e.g. "ollama serve" or "lms server
+# start". SERVER_STOP is for servers that carry on after that command exits
+# ("lms server stop"); otherwise chitchat stops what it started when you leave.
+SERVER_START = os.getenv("SERVER_START")
+SERVER_STOP = os.getenv("SERVER_STOP")
+SERVER_LOG = os.path.join(STATE_DIR, "server.log")
+
+
+def private_dir(path):
+    """Make `path` (and parents) and keep it to you: conversations and logs can
+    hold your code and questions."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def private_open(path, mode="w"):
+    """Open a file only you can read (for logs)."""
+    private_dir(os.path.dirname(path))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if "w" in mode else os.O_APPEND), 0o600)
+    os.chmod(path, 0o600)
+    return os.fdopen(fd, mode)
+
+
+def check_config_trusted():
+    """The config can run commands (SERVER_START, SERVER_STOP, MLX_PYTHON), so
+    only use them from files that you own and nobody else can change. Raises
+    RuntimeError otherwise."""
+    for path in (CONFIG_FILE, LEGACY_ENV):
+        if os.path.exists(path):
+            st = os.stat(path)
+            if st.st_uid != os.getuid() or st.st_mode & 0o022:
+                raise RuntimeError(
+                    f"Not running commands from {path}: others can change it."
+                    f" Fix it with: chmod 600 {path}")
+
+
+def notes():
+    """Things worth saying at start-up about where settings come from."""
+    out = []
+    if os.path.exists(LEGACY_ENV):
+        out.append(f"Settings are read from {LEGACY_ENV}; ./install.sh moves them to {CONFIG_FILE}.")
+    if DB_FILE == LEGACY_DB:
+        out.append(f"Conversations are in {LEGACY_DB}; ./install.sh moves them to {DATA_DIR}.")
+    return out
+
+EMPTY = "No previous history."
+COMMANDS = (
+    "Commands: /new <name>, /load <id>, /list, /rm <id>, /history, /export [file], /clear,"
+    " /model [name], /models [filter], /server [start [model]|stop], /key [status|forget],"
+    " /help, /quit"
+)
+
+
+# --- LOCAL MLX SERVER ---
+def ambiguous_model(name):
+    """The 'publisher/repo' names `name` could mean, if it's a bare 'repo' that
+    more than one publisher under MLX_MODELS_ROOT has; else []."""
+    if any(os.path.isfile(os.path.join(d, "config.json")) for d in
+           (os.path.expanduser(name), os.path.join(MLX_MODELS_ROOT, name))):
+        return []
+    hits = [os.path.relpath(os.path.dirname(c), MLX_MODELS_ROOT) for c in
+            sorted(glob.glob(os.path.join(MLX_MODELS_ROOT, "*", name, "config.json")))]
+    return hits if len(hits) > 1 else []
+
+
+def find_model_dir(name):
+    """A path, 'publisher/repo' or 'repo' under MLX_MODELS_ROOT."""
+    for d in (os.path.expanduser(name), os.path.join(MLX_MODELS_ROOT, name),
+              *glob.glob(os.path.join(MLX_MODELS_ROOT, "*", name))):
+        if os.path.isfile(os.path.join(d, "config.json")):
+            return os.path.abspath(d)
+    return None
+
+
+def mlx_python():
+    """MLX_PYTHON, else this interpreter if it has mlx-lm (install.sh --mlx puts
+    it in .venv, at the tested version), else the one behind mlx_lm.server."""
+    if MLX_PYTHON:
+        check_config_trusted()
+        return MLX_PYTHON
+    if importlib.util.find_spec("mlx_lm"):
+        return sys.executable
+    exe = shutil.which("mlx_lm.server")
+    if exe:
+        with open(exe) as f:
+            first = f.readline()
+        if first.startswith("#!"):
+            return first[2:].strip()
+    return sys.executable
+
+
+def server_up(base_url):
+    try:
+        urllib.request.urlopen(f"{base_url}/models", timeout=2).close()
+        return True
+    except urllib.error.HTTPError:
+        return True  # something answered (e.g. 401), so it's up
+    except OSError:
+        return False
+
+
+def is_local(base_url):
+    return urlparse(base_url).hostname in ("localhost", "127.0.0.1", "::1")
+
+
+MLX_URL = f"http://127.0.0.1:{MLX_PORT}/v1"
+
+
+def local_models():
+    """Short names of the MLX models under MLX_MODELS_ROOT: 'repo', or
+    'publisher/repo' where two publishers have the same repo."""
+    dirs = sorted(
+        os.path.relpath(os.path.dirname(c), MLX_MODELS_ROOT)
+        for c in glob.glob(os.path.join(MLX_MODELS_ROOT, "*", "config.json"))
+        + glob.glob(os.path.join(MLX_MODELS_ROOT, "*", "*", "config.json"))
+        if glob.glob(os.path.join(os.path.dirname(c), "*.safetensors"))
+    )
+    repos = [os.path.basename(d) for d in dirs]
+    return sorted((r if repos.count(r) == 1 else d for d, r in zip(dirs, repos)), key=str.lower)
+
+
+def ignore_ctrl_c():
+    """For servers we start. Ctrl-C goes to the whole process group (the
+    terminal's, or Vim's job's); it's meant for the reply, so they ignore it,
+    and we stop them ourselves."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def start_server(command, url, notify=lambda text: None, wait=lambda: None, timeout=120):
+    """Run SERVER_START's `command` and wait for `url` to answer. Returns the
+    process (it may already have exited, if the command starts a daemon).
+    Raises RuntimeError if the server doesn't come up."""
+    check_config_trusted()
+    log = private_open(SERVER_LOG)
+    proc = subprocess.Popen(["/bin/sh", "-c", "exec " + command], stdin=subprocess.DEVNULL,
+                            stdout=log, stderr=subprocess.STDOUT, preexec_fn=ignore_ctrl_c)
+    notify(f"Starting the server ({command})...")
+
+    def failed(why):
+        log.close()
+        with open(SERVER_LOG) as f:
+            tail = "".join(f.readlines()[-20:])
+        return RuntimeError(f"{why}: {command} (log: {SERVER_LOG})" + (f"\n{tail}" if tail.strip() else ""))
+
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if server_up(url):
+                return proc
+            if proc.poll() not in (None, 0):  # 0: it may have started a daemon
+                raise failed(f"The server command failed (exit {proc.returncode})")
+            wait()
+            time.sleep(0.1)
+    except BaseException:  # including Ctrl-C while it starts
+        stop_mlx(proc)
+        raise
+    stop_mlx(proc)
+    raise failed(f"No server at {url} after {timeout}s")
+
+
+def start_mlx(name=None, notify=lambda text: None, wait=lambda: None):
+    """Start mlx_serve.py for model `name` (default MLX_MODEL) unless a server is
+    already up. Returns (base_url, process), process being None if it was already
+    running. Raises RuntimeError if the server can't be started."""
+    url = MLX_URL
+    if server_up(url):
+        notify(f"MLX server already up on :{MLX_PORT}")
+        return url, None
+    name = name or MLX_MODEL
+    model = find_model_dir(name)
+    if not model:
+        raise RuntimeError(f"MLX model not found: {name} (looked in {MLX_MODELS_ROOT})")
+    template_args = os.getenv("MLX_TEMPLATE_ARGS", '{"enable_thinking":false}')
+    where = ["--model", model, "--host", "127.0.0.1", "--port", str(MLX_PORT)]
+    if MLX_SERVER == "mlx_lm":
+        command = [mlx_python(), os.path.join(HERE, "mlx_serve.py"), *where,
+                   "--prompt-cache-size", "2", "--prompt-cache-bytes", "6GB",
+                   "--chat-template-args", template_args]
+    else:
+        command = [mlx_python(), os.path.join(HERE, "chitchat_serve.py"), *where,
+                   "--idle", f"{MLX_IDLE:g}", "--chat-template-args", template_args]
+    log = private_open(MLX_LOG)
+    proc = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+        preexec_fn=ignore_ctrl_c,
+        # A shared server outlives the session that started it, so it gets its
+        # own session: closing the terminal or Vim doesn't take it down.
+        start_new_session=shared_server(),
+        env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
+    )
+    notify(f"Loading {os.path.basename(model)} (log: {MLX_LOG})...")
+    try:
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            if server_up(url):
+                if shared_server():
+                    notify(f"It stays loaded for all chitchat sessions until it's been idle"
+                           f" {MLX_IDLE:g} min (MLX_IDLE); /server shows it, /server stop frees it.")
+                return url, proc
+            if proc.poll() is not None:
+                log.close()
+                with open(MLX_LOG) as f:
+                    tail = "".join(f.readlines()[-20:])
+                raise RuntimeError(f"MLX server exited:\n{tail}")
+            wait()
+            time.sleep(0.1)
+    except BaseException:  # including Ctrl-C while it loads
+        stop_mlx(proc)
+        raise
+    stop_mlx(proc)
+    raise RuntimeError(f"MLX server not ready after 300s, see {MLX_LOG}")
+
+
+def shared_server():
+    """Whether the MLX server we start stays up for other sessions."""
+    return MLX_SERVER != "mlx_lm" and MLX_IDLE > 0
+
+
+def mlx_status():
+    """chitchat_serve.py's /v1/status, or None (down, or another server)."""
+    try:
+        with urllib.request.urlopen(f"{MLX_URL}/status", timeout=2) as r:
+            status = json.load(r)
+        return status if status.get("server") == "chitchat" else None
+    except (OSError, ValueError):
+        return None
+
+
+def shutdown_mlx():
+    """Ask chitchat_serve.py to stop, whoever started it. True if it was up."""
+    try:
+        req = urllib.request.Request(f"{MLX_URL}/shutdown", b"{}", method="POST")
+        urllib.request.urlopen(req, timeout=5).close()
+    except OSError:
+        return False
+    for _ in range(50):
+        if not server_up(MLX_URL):
+            break
+        time.sleep(0.1)
+    return True
+
+
+def describe_mlx(status):
+    """One line about chitchat_serve.py, from its status."""
+    model = os.path.basename((status.get("model") or "").rstrip("/")) or "a model (loading)"
+    left = status.get("unloads_in_s")
+    when = ("stays loaded" if not status.get("idle_minutes") else
+            "busy" if status.get("busy") or left is None else
+            f"unloads after {status['idle_minutes']:g} min idle (in {max(1, round(left / 60))} min)")
+    return (f"MLX server on :{MLX_PORT} (pid {status['pid']}): {model}, "
+            f"{status.get('memory_gb', 0):g} GB, {when}. Shared by all chitchat sessions;"
+            " /server stop frees the memory now.")
+
+
+def stop_mlx(proc):
+    """Stop a server process we started. Returns True if one was stopped."""
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return True
+    return False
+
+
+# --- API KEYS ---
+# Keys live only in the macOS Keychain: service "chitchat", account = the API's
+# host (e.g. openrouter.ai), so one key per provider.
+def key_account(base_url=None):
+    return urlparse(base_url or BASE_URL).hostname or "api"
+
+
+def keychain_key(account):
+    if not shutil.which("security"):
+        return None
+    r = subprocess.run(["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+                        "-a", account, "-w"], capture_output=True, text=True)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def insecure(base_url=None):
+    """True if requests to `base_url` would cross the network unencrypted."""
+    url = urlparse(base_url or BASE_URL)
+    return url.scheme != "https" and not is_local(base_url or BASE_URL)
+
+
+def api_key(base_url=None):
+    """(key, where it came from). Local servers accept any key, hence 'none'.
+    A key is never sent over plain http to another machine."""
+    key = keychain_key(key_account(base_url))
+    if key and insecure(base_url):
+        return "none", (f"nowhere: the Keychain has one for {key_account(base_url)}, but it's"
+                        f" not sent because {base_url or BASE_URL} isn't https")
+    if key:
+        return key, f"Keychain ({KEYCHAIN_SERVICE} / {key_account(base_url)})"
+    return "none", "nowhere"
+
+
+def save_key(key, base_url=None):
+    """Store an API key in the Keychain. The key goes to `security` on stdin, so
+    it never appears in a command line (visible to ps) or shell history."""
+    key = key.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=:-]{8,512}", key):
+        raise ValueError("that doesn't look like an API key (nothing saved)")
+    if not shutil.which("security"):
+        raise ValueError("no macOS Keychain here (chitchat keeps keys only there)")
+    account = key_account(base_url)
+    # `security -i` parses this line itself, so the host must be plain too.
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,253}", account):
+        raise ValueError(f"BASE_URL's host doesn't look right ({account!r}); nothing saved")
+    r = subprocess.run(["security", "-i"], capture_output=True, text=True,
+                       input=f'add-generic-password -U -s {KEYCHAIN_SERVICE} -a "{account}"'
+                             f' -w "{key}"\n')
+    if r.returncode != 0 or keychain_key(account) != key:
+        why = (r.stderr or r.stdout).strip().replace(key, masked(key))  # never echo the key
+        raise ValueError(f"Keychain refused the key: {why}")
+    return account
+
+
+def forget_key(base_url=None):
+    account = key_account(base_url)
+    r = subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN_SERVICE,
+                        "-a", account], capture_output=True, text=True)
+    return account, r.returncode == 0
+
+
+# Values people put in API_KEY for local servers, which take any key.
+PLACEHOLDERS = {"", "n/a", "na", "none", "null", "nil", "dummy", "test", "changeme", "xxx",
+                "lm-studio", "lmstudio", "ollama", "mlx", "local", "sk-", "your-key-here"}
+_KEY_LINE = re.compile(r"^\s*(export\s+)?API_KEY\s*=")
+
+
+def plaintext_keys():
+    """API_KEY lines in the config files, which chitchat never uses: a list of
+    (file, value, kind), kind being 'key' for what looks like a real key,
+    'placeholder' for a value a local server would accept, or 'unknown' for a
+    real-looking key while BASE_URL is local (we can't tell whose it is)."""
+    found = []
+    for path in dict.fromkeys((CONFIG_FILE, LEGACY_ENV)):
+        if os.path.isfile(path):
+            value = dotenv_values(path).get("API_KEY")
+            if value is None:
+                continue
+            value = value.strip()
+            if value.lower() in PLACEHOLDERS or not re.fullmatch(r"[A-Za-z0-9._~+/=:-]{8,512}", value):
+                kind = "placeholder"
+            else:
+                kind = "unknown" if is_local(BASE_URL) else "key"
+            found.append((path, value, kind))
+    return found
+
+
+def remove_key_lines(path):
+    """Take the API_KEY lines out of a config file, keeping its permissions."""
+    with open(path) as f:
+        lines = f.readlines()
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, os.stat(path).st_mode & 0o777)
+    with os.fdopen(fd, "w") as f:
+        f.writelines(line for line in lines if not _KEY_LINE.match(line))
+    os.replace(tmp, path)
+
+
+def tidy_plaintext_keys():
+    """Move real keys from the config files into the Keychain, and drop
+    placeholders. Returns a list of (level, text). Only call it with the
+    user's say-so."""
+    out = []
+    for path, value, kind in plaintext_keys():
+        if kind == "unknown":
+            out.append(("warn", key_advice(path, kind)))
+            continue
+        if kind == "key":
+            try:
+                account = save_key(value)
+            except ValueError as e:
+                out.append(("error", f"Left {path} as it was: {e}"))
+                continue
+            out.append(("ok", f"Moved the key for {account} into the Keychain ({masked(value)})."))
+        remove_key_lines(path)
+        out.append(("ok", f"Removed the API_KEY line from {path}."))
+    return out
+
+
+def key_advice(path, kind, asking=False):
+    """What to say about an API_KEY line: with `asking`, just what it is, as
+    the user is about to be offered the fix; else also how to fix it."""
+    if kind == "key" and asking:
+        return (f"{path} has an API key in plain text. chitchat only uses keys from"
+                " your Keychain, so it isn't being used.")
+    if kind == "placeholder":
+        return (f"{path} has an API_KEY line that chitchat doesn't use"
+                " (local servers need no key). You can delete it.")
+    if kind == "unknown":
+        return (f"{path} has an API key in plain text, which chitchat doesn't use. To keep"
+                " it, set BASE_URL to its provider and run /key; then delete the line.")
+    return (f"{path} has an API key in plain text, which chitchat doesn't use. Run"
+            " chitchat in a terminal to move it into the Keychain, or run /key with it,"
+            " then delete the line.")
+
+
+def masked(key):
+    if key == "none":
+        return "none"
+    return f"…{key[-4:]} ({len(key)} chars)" if len(key) >= 16 else f"set ({len(key)} chars)"
+
+
+# --- MODEL AND SERVER ---
+class Backend:
+    """Which model the chat uses: a local MLX model (served by mlx_serve.py,
+    started on demand) or a model id on BASE_URL."""
+
+    def __init__(self, notify=lambda text: None, wait=lambda: None):
+        self.notify, self.wait = notify, wait
+        self.proc = None    # the MLX server, if we started it
+        self.api_proc = None  # SERVER_START's process, if we ran it
+        self.api_started = False  # we started the server on BASE_URL
+        self.mlx = None     # model folder (or MLX_MODEL) when using MLX
+        self.model = None   # model name sent with each request
+        self.client = None
+
+    @property
+    def label(self):
+        return os.path.basename(self.mlx.rstrip("/")) if self.mlx else self.model
+
+    def open(self):
+        """The model from the config: MLX_MODEL if set, else MODEL_NAME on
+        BASE_URL. Starts its server if chitchat can (MLX, or SERVER_START);
+        raises RuntimeError if that fails."""
+        if MLX_MODEL:
+            folder = find_model_dir(MLX_MODEL)
+            self.mlx = folder or MLX_MODEL
+            # Ask for it by name, so a server that's already up (with another
+            # model) switches to it; else whatever the server was started with.
+            self.model = folder or "default_model"
+            self.client = OpenAI(base_url=MLX_URL, api_key="mlx")
+            self.ensure()
+        else:
+            self.use_api(MODEL_NAME)
+            if SERVER_START and is_local(BASE_URL):
+                self.ensure()
+        return self
+
+    def use_api(self, model):
+        self.mlx, self.model = None, model
+        self.client = OpenAI(base_url=BASE_URL, api_key=api_key()[0])
+
+    def problem(self):
+        """What's worth warning about: a local BASE_URL nobody is serving (requests
+        will fail), or a remote one that isn't https."""
+        return self.no_server() or self.http_warning()
+
+    def http_warning(self):
+        if not self.mlx and insecure():
+            return (f"{BASE_URL} isn't https, so your messages (and the file you're editing)"
+                    " cross the network unencrypted, and your key isn't sent."
+                    " Use its https:// address if it has one.")
+        return None
+
+    def no_server(self):
+        """Why requests will fail, if we can tell: a local BASE_URL nobody is serving."""
+        if not self.mlx and is_local(BASE_URL) and not SERVER_START and not server_up(BASE_URL):
+            return (f"No server is running at {BASE_URL} for {self.model}. Start it"
+                    f" (or set SERVER_START in {CONFIG_FILE} and chitchat will),"
+                    " or switch to a local MLX model: /model <name> (/model lists them).")
+        return None
+
+    def ensure(self):
+        """Start the server if it's down and chitchat can: MLX, or SERVER_START
+        for a local BASE_URL. Raises RuntimeError if it can't be started, or if
+        a local BASE_URL isn't being served and there's no SERVER_START."""
+        if self.mlx:
+            if not server_up(MLX_URL):
+                self.stop_mlx()
+                _, self.proc = start_mlx(self.mlx, self.notify, self.wait)
+        elif SERVER_START and is_local(BASE_URL):
+            if not server_up(BASE_URL):
+                self.api_proc = start_server(SERVER_START, BASE_URL, self.notify, self.wait)
+                self.api_started = True
+        elif self.no_server():
+            raise RuntimeError(self.no_server())
+
+    def stop_mlx(self):
+        stopped = stop_mlx(self.proc)
+        self.proc = None
+        return stopped
+
+    def stop_api(self):
+        """Stop the BASE_URL server, if we started it."""
+        if not self.api_started:
+            return False
+        if SERVER_STOP:
+            check_config_trusted()
+            subprocess.run(["/bin/sh", "-c", SERVER_STOP], capture_output=True, timeout=60)
+        stop_mlx(self.api_proc)
+        self.api_proc, self.api_started = None, False
+        return True
+
+    def stop(self):
+        """When the session ends: stop the servers we started, except a shared
+        MLX server, which stays up for other sessions until it's idle. True if
+        one was stopped."""
+        if shared_server():
+            self.proc = None  # it carries on; its idle timer stops it
+            return self.stop_api()
+        return any([self.stop_mlx(), self.stop_api()])
+
+    def command(self, cmd, arg):
+        """Handle /model, /models, /server and /key status|forget; None if `cmd`
+        isn't one of them. Returns a list of (level, text)."""
+        if cmd == "/model":
+            if not arg:
+                where = f"local MLX, :{MLX_PORT}" if self.mlx else BASE_URL
+                names = local_models()
+                return [("info", f"Model: {self.label} ({where})"),
+                        ("info", "Local MLX models: " + (", ".join(names) or f"none in {MLX_MODELS_ROOT}")),
+                        ("info", "/model <name> switches: a local name uses MLX, anything else "
+                                 f"is a model id on {BASE_URL} (/models lists them).")]
+            several = ambiguous_model(arg)
+            if several:
+                return [("warn", f"{arg} could be {' or '.join(several)}; say which.")]
+            folder = find_model_dir(arg)
+            if folder:
+                self.mlx, self.model = folder, folder
+                self.client = OpenAI(base_url=MLX_URL, api_key="mlx")
+                up = server_up(MLX_URL)
+                return [("ok", f"Model: {self.label} (local MLX). " + (
+                    "It loads on your next message." if up else
+                    "The server starts with your next message, or /server start now."))]
+            self.use_api(arg)
+            return [("ok", f"Model: {arg} on {BASE_URL}")]
+
+        if cmd == "/models":
+            client = OpenAI(base_url=BASE_URL, api_key=api_key()[0])
+            ids = sorted(m.id for m in client.models.list())
+            hits = [i for i in ids if arg.lower() in i.lower()]
+            more = f" (first 60; narrow with /models <filter>)" if len(hits) > 60 else ""
+            return [("info", f"{len(hits)} models on {BASE_URL}{more}:")] + [
+                ("info", "  " + i) for i in hits[:60]]
+
+        if cmd == "/server" and not self.mlx and not arg.startswith("start "):
+            return self.api_server(arg)
+
+        if cmd == "/server":
+            if arg.startswith("start"):
+                name = arg[5:].strip()
+                if name:
+                    # Only a local name: /model would take anything else as a model id on BASE_URL.
+                    out = (self.command("/model", name) if find_model_dir(name) else
+                           [("error", f"No local MLX model called {name}; see /model")])
+                    if out[0][0] != "ok":
+                        return out
+                elif not self.mlx:
+                    return [("warn", "Not using a local model: /server start <name>, see /model")]
+                if server_up(MLX_URL):
+                    return [("info", f"MLX server already up on :{MLX_PORT}.")]
+                self.ensure()
+                return [("ok", f"MLX server up on :{MLX_PORT} with {self.label}.")]
+            if arg == "stop":
+                if mlx_status() and shutdown_mlx():
+                    self.proc = None
+                    return [("ok", "MLX server stopped, and its memory freed" + (
+                        "; your next message starts it again." if self.mlx else "."))]
+                if self.stop_mlx():
+                    return [("ok", "MLX server stopped" + (
+                        "; your next message starts it again." if self.mlx else "."))]
+                if server_up(MLX_URL):
+                    return [("warn", f"The MLX server on :{MLX_PORT} wasn't started by "
+                                     "chitchat, so it's left running.")]
+                return [("info", "MLX server isn't running.")]
+            if arg:
+                return [("warn", "Usage: /server [start [model]|stop]")]
+            status = mlx_status()
+            if status:
+                return [("info", describe_mlx(status))]
+            up = server_up(MLX_URL)
+            state = ("down" if not up else
+                     f"up, started by chitchat (pid {self.proc.pid})" if self.proc and self.proc.poll() is None
+                     else "up, started elsewhere")
+            return [("info", f"MLX server on :{MLX_PORT}: {state}. Model: {self.label}"
+                             + (" (local MLX)" if self.mlx else f" on {BASE_URL}"))]
+
+        if cmd == "/key":
+            if arg == "forget":
+                account, ok = forget_key()
+                if not self.mlx:
+                    self.use_api(self.model)
+                return [("ok" if ok else "info",
+                         f"Key for {account} {'removed from' if ok else 'not in'} the Keychain.")]
+            if arg in ("", "status"):
+                key, where = api_key()
+                if key == "none":
+                    return [("info", f"No key for {key_account()}. /key adds one, typed hidden.")]
+                return [("info", f"Key for {key_account()}: {masked(key)}, from {where}.")]
+            return [("warn", "Usage: /key (asks for it, hidden), /key status, /key forget")]
+
+        return None
+
+    def api_server(self, arg):
+        """/server [start|stop] for the server on BASE_URL."""
+        up = server_up(BASE_URL)
+        ours = self.api_started and (up or (self.api_proc and self.api_proc.poll() is None))
+        if arg == "start":
+            if up:
+                return [("info", f"The server at {BASE_URL} is already up.")]
+            if not (SERVER_START and is_local(BASE_URL)):
+                return [("warn", f"chitchat can't start the server at {BASE_URL}: set SERVER_START"
+                                 f" in {CONFIG_FILE} (e.g. ollama serve), or /server start"
+                                 " <local model> for MLX.")]
+            self.ensure()
+            return [("ok", f"Server up at {BASE_URL}.")]
+        if arg == "stop":
+            if self.stop_api():
+                return [("ok", f"Server at {BASE_URL} stopped" + (
+                    "; your next message starts it again." if SERVER_START else "."))]
+            if up:
+                return [("warn", f"The server at {BASE_URL} wasn't started by chitchat,"
+                                 " so it's left running.")]
+            return [("info", f"No server is running at {BASE_URL}.")]
+        if arg:
+            return [("warn", "Usage: /server [start [model]|stop]")]
+        state = ("down" if not up else "up, started by chitchat" if ours else "up, started elsewhere")
+        auto = (f" Your next message starts it ({SERVER_START})." if not up and SERVER_START
+                and is_local(BASE_URL) else "")
+        return [("info", f"Server at {BASE_URL}: {state}. Model: {self.model}.{auto}")]
+
+    def set_key(self, key):
+        """Save a key for BASE_URL's host; returns a list of (level, text)."""
+        try:
+            account = save_key(key)
+        except ValueError as e:
+            return [("error", f"Key not saved: {e}")]
+        out = [("ok", f"Key for {account} saved in the Keychain ({masked(key)}).")]
+        if not self.mlx:
+            self.use_api(self.model)
+        return out
+
+
+# --- STORAGE ---
+def init_db():
+    """Create threads table if it doesn't exist."""
+    folder = os.path.dirname(DB_FILE)
+    if os.path.abspath(folder) == os.path.abspath(DATA_DIR):
+        private_dir(folder)  # ours; not a folder of yours that holds an older db
+    else:
+        os.makedirs(folder, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE)
+    os.chmod(DB_FILE, 0o600)  # SQLite gives its journal files the same
+    conn.execute("""CREATE TABLE IF NOT EXISTS threads
+                    (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     name TEXT,
+                     summary TEXT,
+                     buffer TEXT,
+                     updated TEXT)""")
+    conn.commit()
+    conn.close()
+
+
+def save_thread(thread_id, name, summary, buffer):
+    """Save or update a thread."""
+    conn = sqlite3.connect(DB_FILE)
+    if thread_id is None:
+        conn.execute(
+            "INSERT INTO threads (name, summary, buffer, updated) VALUES (?, ?, ?, ?)",
+            (name, summary, json.dumps(buffer), datetime.now().isoformat()),
+        )
+        thread_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    else:
+        conn.execute(
+            "UPDATE threads SET summary=?, buffer=?, updated=? WHERE id=?",
+            (summary, json.dumps(buffer), datetime.now().isoformat(), thread_id),
+        )
+    conn.commit()
+    conn.close()
+    return thread_id
+
+
+def load_thread(thread_id):
+    """Load a thread by ID."""
+    conn = sqlite3.connect(DB_FILE)
+    row = conn.execute(
+        "SELECT name, summary, buffer FROM threads WHERE id=?", (thread_id,)
+    ).fetchone()
+    conn.close()
+    if row:
+        return row[0], row[1], json.loads(row[2])
+    return None, EMPTY, []
+
+
+def list_threads():
+    """All threads, most recently updated first."""
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute(
+        "SELECT id, name, updated FROM threads ORDER BY updated DESC"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def delete_thread(thread_id):
+    """Delete a thread by ID."""
+    conn = sqlite3.connect(DB_FILE)
+    deleted = conn.execute("DELETE FROM threads WHERE id=?", (thread_id,)).rowcount
+    conn.commit()
+    conn.close()
+    return deleted > 0
+
+
+# --- CONVERSATION ---
+class Chat:
+    """One conversation: recent messages plus a running summary of older ones."""
+
+    def __init__(self, backend, system_prompt="You are a helpful assistant."):
+        self.backend = backend
+        self.system_prompt = system_prompt
+        self.thread_id = None
+        self.name = None
+        self.summary = EMPTY
+        self.buffer: list[ChatCompletionMessageParam] = []
+
+    @property
+    def client(self):
+        return self.backend.client
+
+    @property
+    def model(self):
+        return self.backend.model
+
+    def reset(self, name=None):
+        self.thread_id, self.name = None, name
+        self.summary, self.buffer = EMPTY, []
+
+    def save(self):
+        """Saved threads are those started with /new or loaded with /load."""
+        if self.thread_id or self.name:
+            self.thread_id = save_thread(self.thread_id, self.name, self.summary, self.buffer)
+
+    def as_markdown(self):
+        """The current thread as Markdown: summary of older messages, then recent ones."""
+        parts = [f"# {self.name or 'Unsaved chat'}"]
+        if self.summary != EMPTY:
+            parts.append(f"## Earlier (summary)\n\n{self.summary}")
+        for m in self.buffer:
+            parts.append(f"## {m['role'].title()}\n\n{m['content']}")
+        return "\n\n".join(parts) + "\n"
+
+    def command(self, line):
+        """Run a slash command other than /quit. Returns a list of (level, text)
+        with level one of info, ok, warn, error, markdown."""
+        cmd, _, arg = line.partition(" ")
+        cmd, arg = cmd.lower(), arg.strip()
+
+        if cmd in ("/help", "/?"):
+            return [("info", COMMANDS)]
+
+        try:
+            out = self.backend.command(cmd, arg)
+        except Exception as e:
+            return [("error", f"{cmd}: {e}")]
+        if out is not None:
+            return out
+
+        if cmd == "/new":
+            self.save()
+            self.reset(arg or f"Thread {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+            return [("ok", f"Started new thread: {self.name}")]
+
+        if cmd in ("/load", "/rm"):
+            try:
+                tid = int(arg)
+            except ValueError:
+                return [("warn", f"Usage: {cmd} <thread_id>")]
+            if cmd == "/rm":
+                if not delete_thread(tid):
+                    return [("error", f"No thread {tid}; /list shows them.")]
+                if self.thread_id == tid:
+                    self.reset()
+                return [("warn", f"Thread {tid} deleted.")]
+            name, summary, buffer = load_thread(tid)
+            if not name:
+                return [("error", "Thread not found.")]
+            self.save()
+            self.thread_id, self.name = tid, name
+            self.summary, self.buffer = summary, buffer
+            return [("ok", f"Loaded: {self.name}")]
+
+        if cmd == "/list":
+            threads = list_threads()
+            if not threads:
+                return [("info", "No threads saved.")]
+            return [("info", "Threads:")] + [
+                ("info", f" {'*' if tid == self.thread_id else ' '}[{tid}] {name}"
+                         f"  (updated: {updated[:16]})")
+                for tid, name, updated in threads
+            ]
+
+        if cmd == "/history":
+            if self.buffer or self.summary != EMPTY:
+                return [("markdown", self.as_markdown())]
+            return [("info", "Nothing yet.")]
+
+        if cmd == "/export":
+            path = arg or (self.name or "chat").replace("/", "-") + ".md"
+            try:
+                with open(os.path.expanduser(path), "w") as f:
+                    f.write(self.as_markdown())
+                return [("ok", f"Exported to {path}")]
+            except OSError as e:
+                return [("error", f"Export failed: {e}")]
+
+        if cmd == "/clear":
+            # A saved thread is kept as it was; the fresh start is saved too,
+            # as a new thread with the same name.
+            old_id, name = self.thread_id, self.name
+            self.save()
+            self.reset(name)
+            if old_id:
+                return [("warn", f"Memory cleared. [{old_id}] {name} is kept as it was;"
+                                 " from here on is saved as a new thread with the same name.")]
+            return [("warn", "Memory cleared.")]
+
+        return [("warn", f"Unknown command. {COMMANDS}")]
+
+    def stream(self, user_text, context=""):
+        """Yield the reply in pieces. `context` is added to the system prompt for
+        this turn only, so it isn't stored or summarised. The exchange is kept
+        only if the reply completes; close the generator to abandon it."""
+        self.buffer.append({"role": "user", "content": user_text})
+        payload: list[ChatCompletionMessageParam] = [
+            {"role": "system",
+             "content": f"{self.system_prompt}{context}\n\nKey facts from past: {self.summary}"}
+        ] + self.buffer
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model, messages=payload, temperature=MODEL_TEMP, stream=True
+            )
+            text = ""
+            try:
+                for chunk in response:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        piece = chunk.choices[0].delta.content
+                        text += piece
+                        yield piece
+            finally:
+                response.close()  # stops generation on the server if we bail early
+        except BaseException:
+            self.buffer.pop()  # don't keep a question that never got an answer
+            raise
+        self.buffer.append({"role": "assistant", "content": text})
+        self.save()
+
+    def needs_compact(self):
+        return len(self.buffer) >= SUMMARIZE_THRESHOLD
+
+    def compact(self):
+        """Fold the oldest messages into the running summary so no facts are lost."""
+        old = self.buffer[:4]
+        combined = "\n".join(f"{m['role']}: {m['content']}" for m in old)
+        # Drop the messages only once their summary is in, so an error or
+        # Ctrl-C here loses nothing; we just try again after the next reply.
+        try:
+            response = self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system",
+                     "content": "Merge the existing summary and the new messages into "
+                                "concise bullet points of facts."},
+                    {"role": "user",
+                     "content": f"Existing summary:\n{self.summary}\n\nNew messages:\n{combined}"},
+                ],
+                temperature=MODEL_TEMP,
+            )
+            summary = response.choices[0].message.content
+        except Exception:
+            return  # keep what we had rather than losing it
+        if summary:
+            self.summary, self.buffer = summary, self.buffer[len(old):]
+            self.save()

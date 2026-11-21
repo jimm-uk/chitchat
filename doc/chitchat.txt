@@ -1,0 +1,281 @@
+*chitchat.txt*  A chat bar for working on code with a local or cloud model
+
+Author:  Jim Morrish
+License: MIT
+
+==============================================================================
+CONTENTS                                                   *chitchat-contents*
+
+  1. Quick start ............................ |chitchat-quickstart|
+  2. Messages and commands .................. |chitchat-slash|
+  3. Selecting, copying and applying ........ |chitchat-selecting|
+  4. Models and the local server ............ |chitchat-models|
+  5. API keys ............................... |chitchat-keys|
+  6. Commands and mappings .................. |chitchat-commands|
+  7. Options ................................ |chitchat-options|
+
+==============================================================================
+1. QUICK START                                           *chitchat-quickstart*
+
+  <Leader>ai        open the bar, type a question, press Enter
+  V j <Leader>ai    select some lines first, to ask about just those
+  <Leader>aa        see the reply's code over those lines as a diff;
+                    :w accepts it, q rejects it
+  <Leader>ai        (in the bar) back to your file
+  q                 (in the bar, after Esc) close it
+
+With every message the model sees the file you're editing, with line
+numbers, so you can just ask "why does line 40 fail?".
+
+Files that may hold secrets (.env, keys, credentials, anything in ~/.ssh or
+~/.aws...) are never sent whole: select lines to share just those. Add your
+own patterns with |g:chitchat_private|.
+
+A hint at the right of the bar's status line suggests what you can do next,
+and hints beside code blocks say how to copy them. They're never copied or
+sent.
+
+==============================================================================
+2. MESSAGES AND COMMANDS                                      *chitchat-slash*
+
+Type after "You: " and press Enter. A line that starts with / is a command:
+>
+    You: /model
+    You: /server stop
+<
+Press Esc to read back through the chat. To type again, press i or A: the
+cursor goes back to the prompt.
+
+In Normal mode, / starts a Vim search rather than a command. If a / appears
+at the bottom of the screen instead of after "You:", press Esc, then A.
+
+You can also run any command from your file, without going to the bar:
+>
+    :CC /models claude
+    :CC /new refactoring the parser
+<
+If you send a message while the model is still loading or replying, the bar
+asks you to wait (or press Ctrl-C), so each question gets one answer.
+
+Commands ~
+  /model [name]         show the model, or switch (|chitchat-models|)
+  /models [filter]      list the models on BASE_URL, e.g. /models qwen
+  /server               is the local server up, which model, and when it
+                        unloads (it's shared by every chitchat session, and
+                        stays loaded until it's been idle MLX_IDLE minutes)
+  /server start [name]  start the local server, optionally with a new model
+  /server stop          stop it and free its memory
+  /key                  save an API key, typed hidden (|chitchat-keys|)
+  /key status           which key is in use (its last 4 characters only)
+  /key forget           remove the saved key
+  /file on|off          send the file with your messages, or don't
+  /drop                 detach the lines you selected
+  /apply                same as |:ChitChatApply|
+  /yank                 copy the last reply's code (or the whole reply)
+  /new <name>           start a conversation that's saved
+  /list                 list saved conversations
+  /load <id>  /rm <id>  resume or delete one
+  /history              show this conversation
+  /export [file]        save it as Markdown
+  /clear                start afresh; a saved conversation is kept as it
+                        was, and what follows is saved as a new one with
+                        the same name
+  /help  /keys          list commands, or keys
+  /quit                 stop chitchat and close the bar
+
+==============================================================================
+3. SELECTING, COPYING AND APPLYING                        *chitchat-selecting*
+
+Everything works from the keyboard; there's no need for the mouse.
+
+Asking about part of a file ~
+  V           start selecting lines
+  j  k        extend down or up (5j, or } for the next blank line)
+  vip         or select the block of code under the cursor
+  <Leader>ai  attach the selection to your next message
+
+Line numbers work too: :10,25CC attaches lines 10 to 25.
+
+Copying from the bar ~
+Press Esc, then:
+
+  yc        the code block under the cursor (or the last one in the reply)
+  yr        the whole reply under the cursor
+  [[  ]]    previous / next reply
+  v  V      select freely, then y
+
+Copies go to Vim's unnamed register (p pastes) and to the clipboard (Cmd-V
+in other apps).
+
+Applying a change ~
+After you ask about selected lines, <Leader>aa (or /apply in the bar) opens
+the change in a new tab, as a diff: your file on the left, the proposal on
+the right. Take your time:
+
+  ]c  [c    next / previous difference
+  do        (on the left) take just this difference
+  :w        (on the right) accept the proposal
+  q         reject it, leaving your file as it was
+
+You can edit the proposal before you accept it, and keep editing your file
+meanwhile: only the lines the proposal changes are touched. If those very
+lines change in your file first, chitchat says so instead of overwriting
+them. One u in your file undoes an accepted change.
+
+To replace straight away, without the diff, use :CCApply!. To choose which
+lines are replaced, select them first, or give a range: :10,25CCApply.
+
+Moving between the bar and your file ~
+  <Leader>ai            to the bar, or from the bar back to your file
+  Ctrl-W k  Ctrl-W j    window above / below (works while typing, too)
+  Ctrl-W p              the window you were in before
+
+If you'd like the mouse ~
+:set mouse=a lets you click between windows and drag to select (then y). To
+select with the terminal instead, hold Option while dragging in iTerm2, or
+Fn in Terminal.app.
+
+==============================================================================
+4. MODELS AND THE LOCAL SERVER                               *chitchat-models*
+
+A model is either:
+
+  local    an MLX model folder under MLX_MODELS_ROOT (default ~/models),
+           which chitchat serves itself
+  remote   a model id on BASE_URL: Ollama, OpenRouter, OpenAI...
+
+chitchat starts with MLX_MODEL from your config if set, else MODEL_NAME on
+BASE_URL. You can switch at any time, and the conversation carries on:
+>
+    :CCModel                  the model in use, and your local ones
+    :CCModel gemma<Tab>       Tab completes local names
+    :CCModel openai/gpt-4o    any other name is a model id on BASE_URL
+<
+If two publishers have a model with the same name, chitchat asks which one
+you mean: use publisher/name.
+
+The local server ~
+You rarely need to think about it. When the model is local, your next
+message starts the server if it isn't running; the status line shows
+"loading model…" meanwhile, and Ctrl-C cancels. Stopping a reply with Ctrl-C
+leaves the model loaded.
+
+  :CCServer                 is it up, and who started it?
+  :CCServer start [name]    start it now
+  :CCServer stop            stop it whenever you want the memory back
+
+Switching local models loads the new one on your next message, freeing the
+old one first. chitchat stops the server it started when you :CCQuit or
+leave Vim. A server started some other way is used, but left running.
+
+Ollama and LM Studio can be just as hands-off: set SERVER_START in your
+config (e.g. "ollama serve", or "lms server start" with SERVER_STOP=lms
+server stop), and chitchat starts the server when it isn't answering, and
+stops it when you leave. :CCServer works for it too. Without SERVER_START,
+chitchat tells you when a server on your Mac isn't running.
+
+Logs are in ~/.local/state/chitchat/.
+
+==============================================================================
+5. API KEYS                                                    *chitchat-keys*
+
+Keys are kept in your Mac's login Keychain (service "chitchat", one per
+provider), never in a file.
+
+Setting up OpenRouter ~
+1. In ~/.config/chitchat/config.env:
+>
+    BASE_URL=https://openrouter.ai/api/v1
+    MODEL_NAME=<a model id: :CC /models finds them>
+<
+2. Copy your key from the OpenRouter website.
+3. Run :CCKey (or /key in the bar), paste the key and press Enter. Only
+   stars are shown.
+4. :CC /key status shows its last 4 characters, so you can check it.
+5. Copy something else, so the key isn't left on the clipboard.
+
+How it's kept safe ~
+  - The prompt is |inputsecret()|: nothing is echoed or saved in history.
+  - The key reaches the Keychain through a private pipe and macOS's own
+    `security` tool, so it never appears in a command line or shell history.
+  - It's never shown in the bar, stored with your conversations, or sent to
+    a model.
+  - Anything that doesn't look like a key (spaces, quotes) is refused, so a
+    stray paste isn't saved by mistake.
+  - The Keychain is the only place chitchat looks. An API_KEY line in a
+    config file is never used: in the terminal, chitchat offers to move it
+    into the Keychain (only if you say yes), and in Vim it says how.
+
+If you type /key sk-... straight at the prompt, the key is saved and removed
+from the bar, but it was briefly on screen, so /key on its own is better.
+
+To remove the key, use /key forget. To replace it, run :CCKey again, then
+revoke the old key with your provider.
+
+From a shell instead (it asks for the key, hidden):
+>
+    security add-generic-password -U -s chitchat -a openrouter.ai -w
+<
+==============================================================================
+6. COMMANDS AND MAPPINGS                                   *chitchat-commands*
+
+Each command has a short form: :CC for :ChitChat, :CCApply for
+:ChitChatApply, and so on. Any unique start works too, so :CCM is :CCModel.
+If you already have a :CC... command, yours is kept.
+
+                                                        *:ChitChat* *:CC*
+:ChitChat               Go to the bar, opening it if needed. From the bar,
+                        go back to your file.
+:'<,'>ChitChat          Attach the selected lines to your next message.
+:ChitChat {question}    Ask straight away.
+:ChitChat /{command}    Run a command (|chitchat-slash|).
+                                                        *:ChitChatApply*
+:ChitChatApply          Show the last reply's code over the lines you
+                        attached, as a diff to accept or reject
+                        (|chitchat-selecting|). With a range, over that
+                        range. With neither, copy the code.
+:ChitChatApply!         The same, without the diff.
+                                                        *:ChitChatModel*
+:ChitChatModel [name]   Show or switch the model.
+                                                        *:ChitChatServer*
+:ChitChatServer [start [name]|stop]
+                        Check, start or stop the local server.
+                                                        *:ChitChatKey*
+:ChitChatKey            Save an API key, typed hidden.
+                                                        *:ChitChatStop*
+:ChitChatStop           Stop a reply, or a model that's loading.
+                                                        *:ChitChatQuit*
+:ChitChatQuit           Stop chitchat (and its server) and close the bar.
+
+Mappings ~
+  <Leader>ai   switch between your file and the bar; with a selection,
+               attach it
+  <Leader>aa   apply the last reply's code (|:ChitChatApply|)
+
+In the bar, after Esc: q close, Ctrl-C stop, g? keys, yc yr [[ ]].
+
+==============================================================================
+7. OPTIONS                                                  *chitchat-options*
+
+Put any of these in your .vimrc. All are optional.
+
+*g:chitchat_python*         Python with requirements.txt installed
+                          (default: the one install.sh set up).
+*g:chitchat_height*         Height of the bar in lines (12).
+*g:chitchat_send_file*      0 to not send your file (1). /file on|off
+                          changes it for now.
+*g:chitchat_private*        Extra patterns for private files, matched against
+                          the full path, e.g. ['/work/', '\.sqlite$'].
+*g:chitchat_max_context*    How much of the file to send, in characters;
+                          larger files are sent around the cursor (24000).
+*g:chitchat_apply_preview*  0 to apply code without the diff (1).
+*g:chitchat_hints*          0 to hide the hints (1). Those beside code blocks
+                          need Vim 9 and use the ChitChatHint highlight.
+*g:chitchat_no_mappings*    1 to skip the <Leader> mappings.
+*g:chitchat_no_short_commands*
+                          1 to skip the :CC... short commands.
+
+Everything else (BASE_URL, MODEL_NAME, SERVER_START, MLX_MODEL...) goes in
+~/.config/chitchat/config.env; config.example.env lists it all.
+
+ vim:tw=78:ts=8:ft=help:norl:

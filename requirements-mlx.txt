@@ -1,0 +1,2 @@
+# For models on your Mac: ./install.sh --mlx
+mlx-lm==0.32.2

@@ -1,76 +1,141 @@
 # chitchat
 
-A small, colourful terminal chat for any OpenAI-compatible API (LM Studio, Ollama, OpenAI…), or a local MLX model it serves itself.
-Replies stream in as rendered Markdown via [Rich](https://github.com/Textualize/rich); threads are saved in SQLite.
+A small, friendly chat for your terminal, and a chat bar for Vim that can see the file you're working on.
 
-Tested on macOS, Python 3.12+.
+Use a model on your own Mac (MLX), any OpenAI-compatible server such as Ollama, or a cloud service such as OpenRouter. Replies stream in as formatted Markdown, and conversations can be saved and picked up later.
 
-## Setup
+Made for macOS and Python 3.12+.
 
-```sh
-pip install -r requirements.txt
-python chitchat.py
-```
-
-Optional `.env`:
-
-```
-BASE_URL=http://localhost:1234/v1
-MODEL_NAME=google/gemma-3-1b
-API_KEY=lm-studio
-MODEL_TEMP=0.8
-# MLX_MODEL=gemma-3-1b-it-qat-4bit   # serve a local MLX model instead (below)
-```
-
-### Local MLX models (Apple silicon)
-
-Set `MLX_MODEL` and chitchat starts its own `mlx_lm.server` (via `mlx_serve.py`), waits for the model to load, and stops the server when you quit. If a server is already running on the port it's reused and left running, with whatever model it already has loaded.
-
-Models must be in MLX format (a folder with `config.json` and `*.safetensors`); GGUF folders won't load. The server runs offline and never contacts Hugging Face.
+## Install
 
 ```sh
-pip install mlx-lm   # into the Python that will run the server (see MLX_PYTHON)
-MLX_MODEL=gemma-3-1b-it-qat-4bit python chitchat.py
+git clone git@github.com:jimm-uk/chitchat.git ~/Projects/chitchat
+cd ~/Projects/chitchat
+./install.sh            # add --mlx for models on your Mac
 ```
+
+The installer sets up a Python environment, a `chitchat` command and the Vim plugin. It's safe to run again after a `git pull`. Packages are pinned to the versions tested together; `./install.sh --update` moves them to the latest releases, so check `git diff` and give it a try before committing. Then type `chitchat`, ask a question and press Enter. Commands start with `/`. If you forget one, `/help` lists them all.
+
+For a quick question, ask it straight from the shell. chitchat prints the answer and exits, and nothing is saved:
+
+```sh
+chitchat "what's the tar flag for gzip?"
+git diff | chitchat "summarise this"
+```
+
+If a model server is already running (say, the one Vim started), chitchat uses it. Otherwise it starts one and stops it again afterwards. Piped into another command, chitchat prints plain text and sends its own messages to stderr.
+
+Everything personal stays out of the repo:
 
 | | |
 |---|---|
-| `MLX_MODEL` | model folder path, or a folder name under `MLX_MODELS_ROOT` (`repo` or `publisher/repo`) |
-| `MLX_MODELS_ROOT` | default `~/models` |
-| `MLX_PORT` | default `8080` |
-| `MLX_PYTHON` | interpreter with mlx-lm; default is the one behind `mlx_lm.server` |
-| `MLX_TEMPLATE_ARGS` | default `{"enable_thinking":false}` |
+| `~/.config/chitchat/config.env` | your settings |
+| `~/.local/share/chitchat/chitchat.db` | saved conversations |
+| `~/.local/state/chitchat/` | server logs |
+| your Mac's Keychain | API keys |
 
-`mlx_serve.py` caps MLX's buffer pool and wired memory (`MLX_CACHE_LIMIT`, `MLX_WIRED_LIMIT`) and fills in each model's own sampling defaults. The server log is `chitchat-mlx.log`; check its last lines if a model fails to load. `BASE_URL`, `MODEL_NAME` and `API_KEY` are ignored while `MLX_MODEL` is set.
+Only you can read these, as they can hold your code and questions. If you used chitchat before, the installer moves your `.env` and conversations into place.
 
-### Cloud models
+## Pick a model
 
-Point `BASE_URL` at any OpenAI-compatible aggregator (e.g. `https://openrouter.ai/api/v1`). Keep the key out of plain text with the macOS Keychain; shell variables override `.env`:
+Open `~/.config/chitchat/config.env` and uncomment one setup. You can always switch later with `/model`, without restarting. Each local option can run without a window to look after: chitchat starts the server when you need it.
 
-```sh
-security add-generic-password -s chitchat -a api -w   # prompts for the key
-API_KEY=$(security find-generic-password -s chitchat -w) python chitchat.py
+**MLX, on your Mac (Apple silicon).** This is the simplest option and needs nothing else running. Put MLX models in `~/models` and name one:
+
 ```
+MLX_MODEL=gemma-3-1b-it-qat-4bit
+```
+
+chitchat runs its own small server for this (`chitchat_serve.py`). The Vim bar, the terminal chat and quick questions all share it, so the model loads once, the first time you ask something. After that, answers start in about 0.2 seconds, even with a file attached, because each turn only processes what's new. The model stays loaded until nothing has used it for 15 minutes (`MLX_IDLE`). `/server` shows what's loaded and when it unloads. Need the memory back sooner? `/server stop` frees it, and your next message loads the model again.
+
+This needs `./install.sh --mlx` and models in MLX format (GGUF won't load). For a model that's quick and light on memory, choose a mixture-of-experts one, such as `Qwen3-Coder-30B-A3B` (A3B: only 3B of its 30B parameters work on each word).
+
+**Ollama, or LM Studio without its window.** Set `SERVER_START`, and chitchat runs it whenever the server isn't answering:
+
+```
+BASE_URL=http://localhost:11434/v1
+MODEL_NAME=gemma3:1b
+SERVER_START=ollama serve
+```
+
+For LM Studio, use `BASE_URL=http://localhost:1234/v1` with `SERVER_START=lms server start` and `SERVER_STOP=lms server stop`. A server you start yourself is used, and left running.
+
+**A cloud service,** such as OpenRouter:
+
+```
+BASE_URL=https://openrouter.ai/api/v1
+MODEL_NAME=<a model id: /models lists them>
+```
+
+Then save your key with `/key`, as described below.
+
+### Your API key stays safe
+
+Type `/key` (`:CCKey` in Vim), paste the key and press Enter. Nothing is shown as you type.
+
+The key goes into your Mac's Keychain, the only place chitchat looks for one. It never goes into a file, your history, the screen or a model. `/key status` shows its last four characters and `/key forget` removes it. To use a new key, run `/key` again, then revoke the old one with your provider.
+
+Found an old `API_KEY` line in a config file? chitchat won't use it. Next time you start it in the terminal, it offers to move the key into your Keychain and take it out of the file. It only does that if you say yes.
+
+## In Vim
+
+A chat bar opens along the bottom of the window. With every message, the model sees the file you're editing (with line numbers), so it can explain, review or fix it with you. Files that may hold secrets, such as `.env`, keys or anything in `~/.ssh`, are never sent whole; select lines to share just those.
+
+`install.sh` sets it up for you. You need Vim 8.2 or later (not Neovim), and Vim 9 for the hints.
+
+| | |
+|---|---|
+| `<Leader>ai` | go to the chat bar, or from the bar back to your file |
+| `V` `j`, then `<Leader>ai` | ask about just the lines you selected |
+| `<Leader>aa` | see the reply's code over those lines as a diff: `:w` accepts, `q` rejects |
+| `:CCModel` | show or change the model (Tab completes local ones) |
+| `:CC /list` | run any `/` command from any window |
+
+**In the bar,** type after `You:` and press Enter. Press Esc to read back through the chat, and `i` to type again. A hint at the right of the bar's status line suggests what you can do next.
+
+| | |
+|---|---|
+| `yc` · `yr` | copy the code block or the reply under the cursor |
+| `[[` · `]]` | previous or next reply |
+| `Ctrl-W k` | back to your file (works while typing too) |
+| Ctrl-C | stop a reply |
+| `q` | close the bar |
+| `g?` | show these keys |
+
+Anything you copy also goes to the clipboard, ready for Cmd-V elsewhere.
+
+`:help chitchat` has the full guide, including settings for your `.vimrc`.
 
 ## Commands
 
 | | |
 |---|---|
-| `/new <name>` | start a saved thread |
-| `/load <id>` | resume a thread |
-| `/list` | list threads |
-| `/rm <id>` | delete a thread |
-| `/history` | show the current thread |
-| `/export [file]` | save the current thread as Markdown |
-| `/clear` | forget the current conversation |
-| `/help` | show commands |
-| `/quit` | save and exit (Ctrl-D works too) |
+| `/model [name]` | show the model, or switch to another |
+| `/models [filter]` | list the models on `BASE_URL` |
+| `/server [start\|stop]` | check, start or stop the local model |
+| `/key [status\|forget]` | save, check or remove your API key |
+| `/new <name>` | start a conversation that's saved |
+| `/list` · `/load <id>` · `/rm <id>` | see, resume or delete saved conversations |
+| `/history` · `/export [file]` | show the conversation, or save it as Markdown |
+| `/clear` | start afresh (a saved conversation is kept as it was) |
+| `/quit` | save and leave (Ctrl-D works too) |
 
-Chats without `/new` or `/load` aren't saved. Older messages are folded into a running summary so long chats keep their context.
+Conversations started with `/new` or `/load` are saved as you go. Long ones are summarised along the way, so the model keeps track.
+
+## If something goes wrong
+
+- **"No server is running at …"**: start it, or add `SERVER_START` to your config so chitchat does. Or switch to a model on your Mac with `/model <name>`.
+- **A model or server won't start**: the end of its log in `~/.local/state/chitchat/` usually says why.
+- **"Not authorised" from a cloud service**: `/key status` shows which key is in use. `/key` replaces it.
+- **The Vim bar can't start**: run `./install.sh` again, or set `g:chitchat_python` to a Python with the requirements.
+
+After changing the core or the terminal tool, `.venv/bin/python -m unittest discover tests` checks that the basics still work, in about a second. It doesn't need a model and doesn't touch your settings or chats.
+
+`config.example.env` lists every setting. How the MLX server handles memory is described at the top of `chitchat_serve.py`.
 
 ## Credits
 
-`mlx_serve.py` is copied unchanged from my hush project (`hush_sbx`).
+`mlx_serve.py` comes unchanged from my hush project (`hush_sbx`). chitchat uses it only with `MLX_SERVER=mlx_lm`.
 
 ## License
 
