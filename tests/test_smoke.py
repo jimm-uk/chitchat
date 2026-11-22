@@ -5,6 +5,7 @@ needed, and your own settings and chats are never touched.
 """
 
 import io
+import shutil
 import os
 import subprocess
 import sys
@@ -88,6 +89,16 @@ class Core(unittest.TestCase):
         self.assertIn("stays loaded", core.describe_mlx({**status, "idle_minutes": 0}))
         self.assertIsNone(core.mlx_status())  # nothing on MLX_PORT in the tests
 
+    def test_edit_stops_after_its_code(self):
+        import chitchat_vim
+        self.assertFalse(chitchat_vim.code_closed("Here:\n```py\nx = 1\n"))
+        self.assertFalse(chitchat_vim.code_closed("Here:\n```py\nx = 1\n```"))  # may go on
+        self.assertTrue(chitchat_vim.code_closed("Here:\n```py\nx = 1\n```\nThat"))
+        self.assertFalse(chitchat_vim.code_closed("<think>```\nno\n```\n"))
+        pieces = ["```\n", "x\n", "```\n", "talk", "more talk"]
+        self.assertEqual("".join(chitchat_vim.until_code_ends(iter(p for p in pieces))),
+                         "```\nx\n```\n")
+
     def test_server_script_parses(self):
         import ast
         with open(os.path.join(ROOT, "chitchat_serve.py")) as f:
@@ -124,6 +135,26 @@ class Terminal(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertIn("No server", result.stderr)
+
+
+@unittest.skipUnless(shutil.which("vim"), "needs vim")
+class Vim(unittest.TestCase):
+    def test_edit_in_place(self):
+        # The plugin, end to end, with tests/fake_backend.py for the model.
+        fake = os.path.join(TMP, "fake-python")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -u '
+                    f'"{os.path.join(ROOT, "tests", "fake_backend.py")}"\n')
+        os.chmod(fake, 0o755)
+        out = os.path.join(TMP, "vim-errors.txt")
+        env = {**os.environ, "CHITCHAT_ROOT": ROOT, "CHITCHAT_FAKE": fake,
+               "CHITCHAT_TEST_OUT": out}
+        subprocess.run(["vim", "--not-a-term", "-Nu", "NONE", "-i", "NONE",
+                        "-S", os.path.join(ROOT, "tests", "test_edit.vim")],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, env=env, timeout=60)
+        with open(out) as f:
+            self.assertEqual(f.read(), "")
 
 
 if __name__ == "__main__":

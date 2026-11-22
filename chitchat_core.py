@@ -911,23 +911,39 @@ class Chat:
              "content": f"{self.system_prompt}{context}\n\nKey facts from past: {self.summary}"}
         ] + self.buffer
         try:
-            response = self.client.chat.completions.create(
-                model=self.model, messages=payload, temperature=MODEL_TEMP, stream=True
-            )
             text = ""
-            try:
-                for chunk in response:
-                    if chunk.choices and chunk.choices[0].delta.content:
-                        piece = chunk.choices[0].delta.content
-                        text += piece
-                        yield piece
-            finally:
-                response.close()  # stops generation on the server if we bail early
+            for piece in self.stream_once(payload):
+                text += piece
+                yield piece
         except BaseException:
             self.buffer.pop()  # don't keep a question that never got an answer
             raise
         self.buffer.append({"role": "assistant", "content": text})
         self.save()
+
+    def stream_once(self, messages):
+        """Yield the reply to `messages` in pieces, without keeping anything in
+        the conversation. Close the generator to stop it early."""
+        response = self.client.chat.completions.create(
+            model=self.model, messages=messages, temperature=MODEL_TEMP, stream=True
+        )
+        try:
+            for chunk in response:
+                if chunk.choices and chunk.choices[0].delta.content:
+                    yield chunk.choices[0].delta.content
+        finally:
+            response.close()  # stops generation on the server if we bail early
+
+    def recent(self, limit=6000):
+        """The latest messages as plain text, newest kept, up to `limit` characters."""
+        parts, used = [], 0
+        for m in reversed(self.buffer):
+            part = f"{m['role'].title()}: {m['content']}"
+            if used + len(part) > limit:
+                break
+            parts.append(part)
+            used += len(part)
+        return "\n\n".join(reversed(parts))
 
     def needs_compact(self):
         return len(self.buffer) >= SUMMARIZE_THRESHOLD

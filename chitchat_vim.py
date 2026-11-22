@@ -4,10 +4,15 @@ JSON, one object per line.
 
 Vim sends:
   {"cmd": "chat", "text": "...", "file": {...} | null, "selection": {...} | null}
+  {"cmd": "edit", "text": "...", "file": {...}, "selection": {...}, "history": [...]}
   {"cmd": "command", "text": "/list"}
   {"cmd": "key", "key": "..."}          save an API key in the Keychain
 where file is {"name", "filetype", "lines", "cursor", "modified"} and selection
-is {"start", "end"} (1-based, inclusive, lines of that file).
+is {"start", "end"} (1-based, inclusive, lines of that file). An edit asks for
+code to replace the selected lines, or with end = start - 1 to insert before
+line start; history holds earlier instructions already applied to them. Its
+reply comes as start, chunk and done, like a chat reply, but isn't kept in
+the conversation. A file with "private": true sends only the selected lines.
 SIGINT interrupts the reply in progress.
 
 The backend answers with {"type": ...}:
@@ -23,6 +28,7 @@ License: MIT
 import atexit
 import json
 import os
+import re
 import signal
 import sys
 
@@ -38,6 +44,14 @@ When you propose a code change, put the complete replacement code in a fenced co
 block, without line numbers. If the user attached a selection, a single code block
 in your reply should be a drop-in replacement for exactly the selected lines,
 keeping their indentation."""
+
+EDIT_PROMPT = """You are editing code in the user's file, inside the Vim editor.
+Reply with exactly one fenced code block holding the new lines, and nothing else:
+no explanation before or after it, no line numbers.
+When replacing lines, the block replaces exactly those lines: keep any you don't
+need to change as they are, with their indentation.
+When inserting, the block holds only the new lines, indented to fit where they go.
+Match the language and style of the code around it."""
 
 out = sys.stdout
 
@@ -101,6 +115,61 @@ def question(text, f, sel):
             f"```{f.get('filetype') or ''}\n{picked}\n```\n\n{text}")
 
 
+def edit_messages(chat, msg):
+    """The one-off conversation for an edit: the file, what to change, and how."""
+    f, sel, text = msg["file"], msg["selection"], msg["text"]
+    lines, name = f["lines"], f.get("name") or "[No Name]"
+    ft = f.get("filetype") or ""
+    start, end = sel["start"], sel["end"]
+    if end >= start:
+        picked = "\n".join(lines[start - 1:end])
+        where = f"Replace lines {start}-{end} of `{name}`:\n```{ft}\n{picked}\n```"
+    else:
+        where = f"Insert new lines into `{name}` before line {start}."
+        if not f.get("private"):
+            near = [f"line {n}: `{lines[n - 1]}`" for n in (start - 1, start)
+                    if 1 <= n <= len(lines)]
+            if near:
+                where += " Its neighbours are " + " and ".join(near) + "."
+    history = msg.get("history") or []
+    if history:
+        where += ("\n\nEarlier instructions for these lines, already applied to them:\n"
+                  + "\n".join(f"- {h}" for h in history))
+    system = EDIT_PROMPT + file_context(f, {"start": start, "end": max(start, end)})
+    talk = chat.recent()
+    if talk:
+        system += ("\n\nYour recent conversation with the user, in case the instruction "
+                   f"refers to it:\n\n{talk}")
+    return [{"role": "system", "content": system},
+            {"role": "user", "content": f"{where}\n\nInstruction: {text}"}]
+
+
+THINKING = re.compile(r"<think>.*?(</think>|$)", re.S)
+FENCE = re.compile(r"\s*```")
+CLOSING_FENCE = re.compile(r"\s*```\s*$")
+
+
+def code_closed(text):
+    """Whether `text` has a whole fenced code block, closing fence and all."""
+    lines = THINKING.sub("", text).split("\n")[:-1]  # the last line may be unfinished
+    opened = next((i for i, line in enumerate(lines) if FENCE.match(line)), None)
+    return opened is not None and any(CLOSING_FENCE.match(line) for line in lines[opened + 1:])
+
+
+def until_code_ends(pieces):
+    """Pass on the pieces of an edit until its code block closes: anything
+    after it would only be talk, so the model needn't write it."""
+    text = ""
+    try:
+        for piece in pieces:
+            text += piece
+            yield piece
+            if code_closed(text):
+                return
+    finally:
+        pieces.close()
+
+
 def ensure_server(backend):
     """Start the MLX server if needed. False if it couldn't be."""
     try:
@@ -120,7 +189,10 @@ def reply(chat, msg, turn):
     if not ensure_server(chat.backend):
         return False
     f, sel = msg.get("file"), msg.get("selection")
-    pieces = chat.stream(question(msg["text"], f, sel), file_context(f, sel))
+    if msg["cmd"] == "edit":
+        pieces = until_code_ends(chat.stream_once(edit_messages(chat, msg)))
+    else:
+        pieces = chat.stream(question(msg["text"], f, sel), file_context(f, sel))
     send(type="start")
     turn["started"] = True
     try:
@@ -147,7 +219,7 @@ def chat_turn(chat, msg):
     finally:
         if not turn["ended"]:
             send(type="done", interrupted=True) if turn["started"] else send(type="cancelled")
-    if ok and chat.needs_compact():
+    if ok and msg["cmd"] == "chat" and chat.needs_compact():
         info("Updating long-term memory...")
         chat.compact()
 
@@ -186,7 +258,7 @@ def main():
             if not line:
                 break  # Vim went away
             msg = json.loads(line)
-            if msg["cmd"] == "chat":
+            if msg["cmd"] in ("chat", "edit"):
                 chat_turn(chat, msg)
             elif msg["cmd"] == "key":
                 for level, text in backend.set_key(msg.pop("key")):

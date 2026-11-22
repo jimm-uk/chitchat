@@ -88,6 +88,7 @@ A chat bar opens along the bottom of the window. With every message, the model s
 | `<Leader>ai` | go to the chat bar, or from the bar back to your file |
 | `V` `j`, then `<Leader>ai` | ask about just the lines you selected |
 | `<Leader>aa` | see the reply's code over those lines as a diff: `:w` accepts, `q` rejects |
+| `<Leader>ae{motion}` | change those lines in place: say how, and the new code appears right there |
 | `:CCModel` | show or change the model (Tab completes local ones) |
 | `:CC /list` | run any `/` command from any window |
 
@@ -104,23 +105,93 @@ A chat bar opens along the bottom of the window. With every message, the model s
 
 Anything you copy also goes to the clipboard, ready for Cmd-V elsewhere.
 
+**Changing code in place.** `<Leader>ae` works like any Vim operator: `<Leader>aeip` for a paragraph, `<Leader>aee` for the current line, or select lines first. Say what you'd like ("make it async", "add type hints") and the new code streams in beneath them. Once it's all there, it goes into your file as a single change. The new lines are tinted, with the old ones just above them.
+
+| | |
+|---|---|
+| `u` · `Ctrl-R` | take the change back, or bring it back |
+| `]c` · `[c` | next or previous part of the change |
+| `do` | put back just the part under the cursor |
+| `<Leader>aa` | keep it (or simply carry on editing) |
+| `<Leader>ae` inside it | refine it: "shorter", "use f-strings"… `u` steps back through each version |
+| `.` | the same instruction on another motion |
+| `<Leader>ao` · `<Leader>aO` | new code below or above the cursor line |
+
+It knows what you've been discussing in the bar, so "do what you suggested" works too. Ctrl-C stops it while it's writing.
+
 `:help chitchat` has the full guide, including settings for your `.vimrc`.
 
-## Commands
+## Command glossary
+
+Everything in one place. In Vim, run a `/` command in the bar or from any window with `:CC /…`.
+
+**Chat commands,** in the terminal and the Vim bar:
 
 | | |
 |---|---|
 | `/model [name]` | show the model, or switch to another |
-| `/models [filter]` | list the models on `BASE_URL` |
-| `/server [start\|stop]` | see what's loaded and when it unloads; start or stop it |
-| `/key [status\|forget]` | save, check or remove your API key |
+| `/models [filter]` | list the models on `BASE_URL`, e.g. `/models qwen` |
+| `/server` | is the local server up, which model, and when it unloads |
+| `/server start [name]` · `/server stop` | start it, optionally with a new model; stop it and free its memory |
+| `/key` | save an API key, typed hidden |
+| `/key status` · `/key forget` | which key is in use (last four characters); remove it |
 | `/new <name>` | start a conversation that's saved |
 | `/list` · `/load <id>` · `/rm <id>` | see, resume or delete saved conversations |
 | `/history` · `/export [file]` | show the conversation, or save it as Markdown |
 | `/clear` | start afresh (a saved conversation is kept as it was) |
-| `/quit` | save and leave (Ctrl-D works too) |
+| `/help` | list the commands |
+| `/quit` | save and leave (Ctrl-D in the terminal) |
 
 Conversations started with `/new` or `/load` are saved as you go. Long ones are summarised along the way, so the model keeps track.
+
+**In the Vim bar only:**
+
+| | |
+|---|---|
+| `/file on\|off` | send your file with each message, or don't |
+| `/drop` | detach the lines you selected |
+| `/apply` | same as `:CCApply` |
+| `/yank` | copy the last reply's code (or the whole reply) |
+| `/keys` | list the bar's keys |
+
+**Vim commands.** Each has a short form (`:CC`, `:CCApply`…), and any unique start works, so `:CCM` is `:CCModel`.
+
+| | |
+|---|---|
+| `:ChitChat` | go to the bar, opening it if needed; from the bar, back to your file |
+| `:'<,'>ChitChat [question]` | attach the selected lines, or ask about them straight away |
+| `:ChitChat /command` | run a chat command |
+| `:[range]ChitChatApply[!]` | show the last reply's code over your lines as a diff (`!` skips the diff); keep a change made in place |
+| `:[range]ChitChatEdit [how]` | change the lines in place (the cursor line without a range) |
+| `:[range]ChitChatEdit! [how]` | add new code below them instead |
+| `:ChitChatModel [name]` | show or switch the model (Tab completes local ones) |
+| `:ChitChatServer [start [name]\|stop]` | check, start or stop the local server |
+| `:ChitChatKey` | save an API key, typed hidden |
+| `:ChitChatStop` | stop a reply, or a model that's loading |
+| `:ChitChatQuit` | stop chitchat and close the bar (the server stays loaded until idle) |
+
+**Vim keys:**
+
+| | |
+|---|---|
+| `<Leader>ai` | switch between your file and the bar; with a selection, attach it |
+| `<Leader>aa` | apply the last reply's code, or keep a change made in place |
+| `<Leader>ae{motion}` | change those lines in place; also in Visual mode |
+| `<Leader>aee` | change the current line (takes a count) |
+| `<Leader>ao` · `<Leader>aO` | new code below or above the cursor line |
+| `]c` · `[c` · `do` · `<Leader>ar` | while a change is on show: next, previous, put back the part under the cursor, reject it all |
+| `yc` · `yr` · `[[` · `]]` | in the bar: copy the code block or reply; previous or next reply |
+| `q` · Ctrl-C · `g?` | in the bar: close, stop, show the keys |
+
+**From the shell:**
+
+| | |
+|---|---|
+| `chitchat` | chat in the terminal |
+| `chitchat "question"` | ask once, print the answer and exit |
+| `… \| chitchat [question]` | ask about what's piped in |
+
+Settings for your `.vimrc` are under `:help chitchat-options`; everything else goes in `config.env`, and `config.example.env` lists it all.
 
 ## If something goes wrong
 

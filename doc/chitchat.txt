@@ -9,10 +9,11 @@ CONTENTS                                                   *chitchat-contents*
   1. Quick start ............................ |chitchat-quickstart|
   2. Messages and commands .................. |chitchat-slash|
   3. Selecting, copying and applying ........ |chitchat-selecting|
-  4. Models and the local server ............ |chitchat-models|
-  5. API keys ............................... |chitchat-keys|
-  6. Commands and mappings .................. |chitchat-commands|
-  7. Options ................................ |chitchat-options|
+  4. Changing code in place ................. |chitchat-edit|
+  5. Models and the local server ............ |chitchat-models|
+  6. API keys ............................... |chitchat-keys|
+  7. Commands and mappings .................. |chitchat-commands|
+  8. Options ................................ |chitchat-options|
 
 ==============================================================================
 1. QUICK START                                           *chitchat-quickstart*
@@ -21,6 +22,8 @@ CONTENTS                                                   *chitchat-contents*
   V j <Leader>ai    select some lines first, to ask about just those
   <Leader>aa        see the reply's code over those lines as a diff;
                     :w accepts it, q rejects it
+  <Leader>aeip      change a paragraph in place: say how, then u undoes
+                    it or <Leader>aa keeps it (|chitchat-edit|)
   <Leader>ai        (in the bar) back to your file
   q                 (in the bar, after Esc) close it
 
@@ -136,7 +139,50 @@ select with the terminal instead, hold Option while dragging in iTerm2, or
 Fn in Terminal.app.
 
 ==============================================================================
-4. MODELS AND THE LOCAL SERVER                               *chitchat-models*
+4. CHANGING CODE IN PLACE                                      *chitchat-edit*
+
+Tell the model how to change some lines, and it changes them where they
+are. <Leader>ae is an operator, like c or d:
+
+  <Leader>aeip      the paragraph (or block of code) under the cursor
+  <Leader>ae3j      this line and the three below
+  <Leader>aee       just this line (3<Leader>aee for three)
+  V j <Leader>ae    the lines you selected
+  <Leader>ao        new code below this line (<Leader>aO above)
+
+It asks what to do; Up recalls what you asked before. The new code streams
+in beneath the lines without touching them, and Ctrl-C stops it. Once it's
+all there it goes into your file as a single change: new lines tinted,
+with a mark beside them, and the lines they replaced just above, in
+italics.
+
+  u  Ctrl-R         take the change back, or bring it back, marks and all
+  ]c  [c            next / previous part of the change
+  do                put back just the part under the cursor
+  <Leader>aa        keep it and clear the marks (:CCApply)
+  <Leader>ar        take it all back
+
+Carrying on editing keeps it too, as does :w. Nothing is ever lost: u
+always works.
+
+To refine a change, edit inside it again: <Leader>aee on any of its lines
+and "shorter", say. The model sees what you asked before, the marks still
+show what changed from your original, and u steps back through each
+version.
+
+. repeats the edit elsewhere with the same instruction, without asking:
+"add a docstring" on one function, then . on the next.
+
+The model also sees your recent conversation in the bar, so "do what you
+suggested" works. The exchange isn't added to the conversation itself.
+
+If you're typing in the file when the code arrives, it waits until you
+leave Insert mode. If the lines themselves change meanwhile, the new code
+is yanked instead (p pastes it). With |g:chitchat_edit_inline| set to 0,
+edits open as a diff to accept, like |:ChitChatApply|.
+
+==============================================================================
+5. MODELS AND THE LOCAL SERVER                               *chitchat-models*
 
 A model is either:
 
@@ -183,7 +229,7 @@ chitchat tells you when a server on your Mac isn't running.
 Logs are in ~/.local/state/chitchat/.
 
 ==============================================================================
-5. API KEYS                                                    *chitchat-keys*
+6. API KEYS                                                    *chitchat-keys*
 
 Keys are kept in your Mac's login Keychain (service "chitchat", one per
 provider), never in a file.
@@ -223,7 +269,7 @@ From a shell instead (it asks for the key, hidden):
     security add-generic-password -U -s chitchat -a openrouter.ai -w
 <
 ==============================================================================
-6. COMMANDS AND MAPPINGS                                   *chitchat-commands*
+7. COMMANDS AND MAPPINGS                                   *chitchat-commands*
 
 Each command has a short form: :CC for :ChitChat, :CCApply for
 :ChitChatApply, and so on. Any unique start works too, so :CCM is :CCModel.
@@ -241,6 +287,14 @@ If you already have a :CC... command, yours is kept.
                         (|chitchat-selecting|). With a range, over that
                         range. With neither, copy the code.
 :ChitChatApply!         The same, without the diff.
+                        While a change made in place is on show, keep it.
+                                                        *:ChitChatEdit*
+:[range]ChitChatEdit [how]
+                        Change the lines in place (|chitchat-edit|),
+                        asking how if you don't say. Without a range, the
+                        cursor line.
+:[range]ChitChatEdit! [how]
+                        Add new code below the range instead.
                                                         *:ChitChatModel*
 :ChitChatModel [name]   Show or switch the model.
                                                         *:ChitChatServer*
@@ -258,12 +312,20 @@ If you already have a :CC... command, yours is kept.
 Mappings ~
   <Leader>ai   switch between your file and the bar; with a selection,
                attach it
-  <Leader>aa   apply the last reply's code (|:ChitChatApply|)
+  <Leader>aa   apply the last reply's code (|:ChitChatApply|), or keep
+               a change made in place
+  <Leader>ae   change lines in place: an operator, so <Leader>aeip; also
+               in Visual mode. <Leader>aee the line, <Leader>ao <Leader>aO
+               new code below / above (|chitchat-edit|)
+
+While a change made in place is on show, its buffer also has ]c [c do and
+<Leader>ar. They go when the change is kept, and any mappings of your own
+come back.
 
 In the bar, after Esc: q close, Ctrl-C stop, g? keys, yc yr [[ ]].
 
 ==============================================================================
-7. OPTIONS                                                  *chitchat-options*
+8. OPTIONS                                                  *chitchat-options*
 
 Put any of these in your .vimrc. All are optional.
 
@@ -277,11 +339,21 @@ Put any of these in your .vimrc. All are optional.
 *g:chitchat_max_context*    How much of the file to send, in characters;
                           larger files are sent around the cursor (24000).
 *g:chitchat_apply_preview*  0 to apply code without the diff (1).
+*g:chitchat_edit_inline*    0 to show changes made in place as a diff tab
+                          instead (1).
 *g:chitchat_hints*          0 to hide the hints (1). Those beside code blocks
                           need Vim 9 and use the ChitChatHint highlight.
 *g:chitchat_no_mappings*    1 to skip the <Leader> mappings.
 *g:chitchat_no_short_commands*
                           1 to skip the :CC... short commands.
+
+Colours ~
+Changes made in place use ChitChatAdd (new lines), ChitChatAddSign (their
+mark), ChitChatOld (the lines they replaced) and ChitChatGhost (code as it
+arrives). Set any of them in your .vimrc, e.g.
+>
+    highlight ChitChatAdd ctermbg=236 guibg=#2a2a3a
+<
 
 Everything else (BASE_URL, MODEL_NAME, SERVER_START, MLX_MODEL...) goes in
 ~/.config/chitchat/config.env; config.example.env lists it all.

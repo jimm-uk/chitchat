@@ -16,6 +16,12 @@ let s:last_reply = ''   " the last complete reply
 let s:pending_sel = {}  " selection to attach to the next message
 let s:last_sel = {}     " selection sent with the last message, for :ChitChatApply
 let s:send_file = get(g:, 'chitchat_send_file', 1)
+let s:edit = {}         " the edit being written, see s:edit_begin()
+let s:landing = []      " [edit, code] waiting for you to leave Insert mode
+let s:proposals = {}    " buffer number: the change shown in it, see s:propose()
+let s:last_instruction = ''
+let s:fresh = 0         " the edit operator was typed, not repeated with .
+let s:anchors = 0       " text property ids for edits
 
 let s:PROMPT = 'You: '
 let s:HELP = 'Type a question at "You:" and press Enter. Commands start with / at the same prompt:'
@@ -29,7 +35,9 @@ let s:KEYS = [
       \ '  Ctrl-W k  back to your file (or <Leader>ai)   q  close the bar   Ctrl-C  stop a reply',
       \ '  g?        this list                    /help  all commands',
       \ 'Yanks go to the unnamed register and the clipboard: p pastes in Vim, Cmd-V elsewhere.',
-      \ 'In a file, without the mouse: V and j/k select lines, then <Leader>ai (or :ChitChat).']
+      \ 'In a file, without the mouse: V and j/k select lines, then <Leader>ai (or :ChitChat).',
+      \ 'Or change them in place: <Leader>ae{motion} (<Leader>aee a line, <Leader>ao new code below),',
+      \ '  then u undoes, ]c next change, do reverts one, <Leader>aa keeps; . repeats it elsewhere.']
 
 " Highlights for the chat bar, in colours that read well on a dark background
 " (no red, nothing faint). Override ChitChatYou, ChitChatError, etc. to taste.
@@ -40,7 +48,11 @@ let s:COLOURS = {
       \ 'Ok':    'ctermfg=120 guifg=#87ff87',
       \ 'Warn':  'ctermfg=228 guifg=#ffff87',
       \ 'Error': 'cterm=bold ctermfg=213 gui=bold guifg=#ff87ff',
-      \ 'Hint':  'ctermfg=152 guifg=#afd7d7'}
+      \ 'Hint':  'ctermfg=152 guifg=#afd7d7',
+      \ 'Add':   'ctermbg=22 guibg=#203d2b',
+      \ 'AddSign': 'ctermfg=120 guifg=#87ff87',
+      \ 'Old':   'cterm=italic ctermfg=183 gui=italic guifg=#d7afff',
+      \ 'Ghost': 'cterm=italic ctermfg=158 gui=italic guifg=#afffd7'}
 function! s:colours() abort
   for [name, spec] in items(s:COLOURS)
     execute 'highlight default ChitChat' . name . ' ' . spec
@@ -59,6 +71,18 @@ if has('textprop')
     endif
   endfor
   unlet s:name
+  " For editing in place: where the edit goes, the code coming in, the lines
+  " it replaced, and a hint.
+  for [s:name, s:group] in [['anchor', ''], ['ghost', 'Ghost'], ['old', 'Old'], ['note', 'Hint']]
+    if empty(prop_type_get('chitchat_' . s:name))
+      call prop_type_add('chitchat_' . s:name, empty(s:group) ? {} : {'highlight': 'ChitChat' . s:group})
+    endif
+  endfor
+  unlet s:name s:group
+endif
+if has('signs')
+  call sign_define('chitchat_add', {'linehl': 'ChitChatAdd', 'texthl': 'ChitChatAddSign',
+        \ 'text': &encoding ==# 'utf-8' ? '▍' : '+'})
 endif
 
 " The main hint goes at the right of the bar's status line. Hints beside code
@@ -137,9 +161,21 @@ function! s:on_out(ch, line) abort
     redrawstatus!
   elseif type ==# 'state'
     let s:state = msg.text
+    if !empty(s:edit)
+      call s:edit_note()
+    endif
     redrawstatus!
   elseif type ==# 'info'
     call s:say(msg.text, msg.level ==# 'markdown' ? '' : msg.level)
+  elseif !empty(s:edit)
+    " An edit's reply goes into the file, not the bar.
+    if type ==# 'chunk'
+      call s:edit_chunk(msg.text)
+    elseif type ==# 'done'
+      call s:edit_done(msg.interrupted)
+    elseif type ==# 'cancelled'
+      call s:edit_done(1)
+    endif
   elseif type ==# 'start'
     call s:begin_reply()
   elseif type ==# 'chunk'
@@ -159,7 +195,9 @@ function! s:on_err(ch, line) abort
 endfunction
 
 function! s:on_exit(job, status) abort
-  if s:busy
+  if !empty(s:edit)
+    call s:edit_done(1)
+  elseif s:busy
     call s:end_reply(1)
   endif
   let s:model = ''
@@ -245,7 +283,7 @@ function! s:refresh_hints() abort
           \ . s:key('<Leader>aa', ':CCApply')
   elseif empty(s:last_reply)
     let tip = 'Enter sends · in your file, V j ' . s:key('<Leader>ai', ':CC')
-          \ . ' asks about lines · /help'
+          \ . ' asks about lines, ' . s:key('<Leader>ae', ':CCEdit') . ' changes them · /help'
   else
     let tip = 'Esc to read back: [[ ]] between replies, yr copies one · q closes'
   endif
@@ -612,6 +650,10 @@ function! chitchat#apply(range, line1, line2, ...) abort
     call s:accept()
     return
   endif
+  if has_key(s:proposals, bufnr(''))
+    call chitchat#keep()
+    return
+  endif
   let bang = a:0 && a:1
   let code = s:last_code_block()
   if code is v:null
@@ -790,6 +832,639 @@ function! s:proposal_gone(left, from) abort
     endif
     call win_gotoid(a:from)
   endif
+endfunction
+
+" --- editing in place ---
+"
+" <Leader>ae{motion} asks what to change, and the model rewrites those lines.
+" Its code streams in as virtual text below them, then goes into the file as
+" one change, shown hunk by hunk: new lines tinted, the lines they replaced
+" above them. u takes it back and Ctrl-R brings it back, marks and all; do
+" reverts one hunk, <Leader>aa keeps it, and so does carrying on editing.
+" <Leader>ae again inside the change refines it.
+
+let s:vtext = has('textprop') && has('patch-9.0.1000')
+
+" Operators, for mappings: <expr> maps to these, so . repeats the edit with
+" the same instruction on a new motion.
+function! chitchat#edit_op(kind) abort
+  let s:fresh = 1
+  let &operatorfunc = 'chitchat#edit_' . (a:kind ==# 'line' ? 'lines' : a:kind)
+  return a:kind ==# 'line' ? 'g@_' : a:kind ==# 'lines' ? 'g@' : 'g@l'
+endfunction
+
+function! chitchat#edit_lines(type) abort
+  call s:edit_ask(line("'["), line("']"), 0)
+endfunction
+
+function! chitchat#edit_below(type) abort
+  call s:edit_ask(line("'[") + 1, line("'["), 1)
+endfunction
+
+function! chitchat#edit_above(type) abort
+  call s:edit_ask(line("'["), line("'[") - 1, 1)
+endfunction
+
+" :[range]ChitChatEdit[!] [instruction]: ! adds code below the range instead.
+function! chitchat#edit(line1, line2, bang, text) abort
+  if a:bang
+    call s:edit_ask(a:line2 + 1, a:line2, 1, a:text)
+  else
+    call s:edit_ask(a:line1, a:line2, 0, a:text)
+  endif
+endfunction
+
+" Edit lines {start}..{end} of this buffer, or with {insert} add lines before
+" {start}. The instruction is the optional argument, else the last one when
+" repeated with ., else asked for.
+function! s:edit_ask(start, end, insert, ...) abort
+  let fresh = s:fresh
+  let s:fresh = 0
+  if &buftype !=# ''
+    echo 'chitchat: edits are for files; go to one first'
+    return
+  endif
+  if !&modifiable
+    echo 'chitchat: this buffer can''t be changed (''modifiable'' is off)'
+    return
+  endif
+  if s:busy || !empty(s:landing)
+    echohl WarningMsg
+    echo 'chitchat: still writing the last reply (Ctrl-C or :CCStop stops it)'
+    echohl None
+    return
+  endif
+  let target = s:edit_target(bufnr(''), a:start, a:end, a:insert)
+  let text = a:0 ? trim(a:1) : ''
+  if empty(text) && !a:0 && !fresh && !empty(s:last_instruction)
+    let text = s:last_instruction
+  elseif empty(text)
+    " No inputsave(): what you type ahead of the prompt is the instruction.
+    echohl ChitChatYou
+    let text = trim(input(target.label . ': '))
+    echohl None
+    redraw
+  endif
+  if empty(text)
+    return
+  endif
+  call s:edit_begin(target, text)
+endfunction
+
+" What an edit of those lines means here: inside a change on show, refining
+" it; anywhere else, a new edit (and keeping that change).
+function! s:edit_target(buf, start, end, insert) abort
+  let p = get(s:proposals, a:buf, {})
+  if !empty(p) && !p.undone && !a:insert && !empty(p.current)
+    let last = p.start + len(p.current) - 1
+    if a:start <= last && a:end >= p.start
+      return {'buf': a:buf, 'start': p.start, 'end': last, 'insert': 0, 'refine': 1,
+            \ 'label': 'Refine the change'}
+    endif
+  endif
+  if a:insert
+    let label = a:start > 1 ? 'New code below line ' . (a:start - 1) : 'New code above line 1'
+  else
+    let label = a:start == a:end ? 'Edit line ' . a:start : printf('Edit lines %d-%d', a:start, a:end)
+  endif
+  return {'buf': a:buf, 'start': a:start, 'end': a:end, 'insert': a:insert, 'refine': 0,
+        \ 'label': label}
+endfunction
+
+function! s:edit_begin(target, text) abort
+  let t = a:target
+  let buf = t.buf
+  if has_key(s:proposals, buf) && !t.refine
+    call s:settle(buf, '')
+  endif
+  let s:last_instruction = a:text
+  let file = s:file_info(buf, t.start)
+  " Only the lines being edited, from a private file or with /file off.
+  let file.private = s:private(buf) || !s:send_file ? v:true : v:false
+  let sent = t.insert ? [] : file.lines[t.start - 1 : t.end - 1]
+  " The anchor is a text property, so it moves with the lines if you edit
+  " above them while the reply comes. New code goes above line 1, or below
+  " the line before it; a replacement below the lines it replaces.
+  let above = t.insert && t.start == 1
+  let anchor = above ? 1 : t.insert ? t.start - 1 : t.end
+  let s:anchors += 1
+  if has('textprop')
+    call prop_add(anchor, 1, {'bufnr': buf, 'type': 'chitchat_anchor', 'length': 0,
+          \ 'id': s:anchors})
+  endif
+  let s:edit = {'buf': buf, 'insert': t.insert, 'refine': t.refine, 'sent': sent,
+        \ 'anchor': anchor, 'above': above, 'id': s:anchors, 'text': a:text,
+        \ 'indent': s:indent(t.insert ? getbufline(buf, anchor, anchor + 1)[: 1] : sent),
+        \ 'reply': '', 'shown': []}
+  call s:send({'cmd': 'edit', 'text': a:text, 'file': file,
+        \ 'selection': {'start': t.start, 'end': t.insert ? t.start - 1 : t.end},
+        \ 'history': t.refine ? s:proposals[buf].history : []})
+  let s:busy = s:running()
+  if !s:busy
+    call s:edit_clear(s:edit)
+    let s:edit = {}
+    return
+  endif
+  call s:map('<C-c>', ':call chitchat#stop()<CR>')
+  call s:edit_note()
+  redrawstatus!
+  echo 'chitchat: writing… (Ctrl-C stops)'
+endfunction
+
+" Where the edit's anchor is now, or 0 if its line has gone.
+function! s:anchor_line(e) abort
+  if !bufloaded(a:e.buf)
+    return 0
+  endif
+  if !has('textprop')
+    return a:e.anchor
+  endif
+  return get(prop_find({'bufnr': a:e.buf, 'type': 'chitchat_anchor', 'id': a:e.id,
+        \ 'lnum': 1, 'col': 1}, 'f'), 'lnum', 0)
+endfunction
+
+" Beside the anchor: what's happening.
+function! s:edit_note() abort
+  let e = s:edit
+  let lnum = s:anchor_line(e)
+  if !s:vtext || !lnum
+    return
+  endif
+  call prop_remove({'type': 'chitchat_note', 'bufnr': e.buf, 'all': 1})
+  let text = !empty(s:state) ? s:state . '…'
+        \ : empty(e.shown) ? 'thinking…' : printf('writing… %d lines', len(e.shown))
+  call prop_add(lnum, 0, {'bufnr': e.buf, 'type': 'chitchat_note', 'text': text . ' · Ctrl-C stops',
+        \ 'text_align': 'right', 'text_padding_left': 3, 'text_wrap': 'truncate'})
+endfunction
+
+function! s:edit_chunk(text) abort
+  let e = s:edit
+  let e.reply .= a:text
+  let [code, closed] = s:parse_code(e.reply)
+  if code isnot v:null && code !=# e.shown
+    let grew = len(code) != len(e.shown)
+    let e.shown = code
+    call s:ghost(e, code)
+    if grew
+      call s:edit_note()
+    endif
+  endif
+endfunction
+
+" The code so far, as virtual text by the anchor: nothing in the buffer
+" changes until it's all here.
+function! s:ghost(e, code) abort
+  let lnum = s:anchor_line(a:e)
+  if !s:vtext || !lnum
+    return
+  endif
+  call prop_remove({'type': 'chitchat_ghost', 'bufnr': a:e.buf, 'all': 1})
+  let ts = getbufvar(a:e.buf, '&tabstop')
+  for line in a:code
+    call prop_add(lnum, 0, {'bufnr': a:e.buf, 'type': 'chitchat_ghost', 'text': s:shown(line, ts),
+          \ 'text_align': a:e.above ? 'above' : 'below', 'text_wrap': 'truncate'})
+  endfor
+endfunction
+
+" {line} as virtual text shows it: tabs expanded, and never empty.
+function! s:shown(line, ts) abort
+  if stridx(a:line, "\t") < 0
+    return empty(a:line) ? ' ' : a:line
+  endif
+  let out = ''
+  for ch in split(a:line, '\zs')
+    let out .= ch ==# "\t" ? repeat(' ', a:ts - strdisplaywidth(out) % a:ts) : ch
+  endfor
+  return out
+endfunction
+
+" The first fenced code block in {text}: [lines, closed], or [v:null, 0]
+" until one starts. An unfinished block leaves off a last line that may be
+" its closing fence on the way.
+function! s:parse_code(text) abort
+  let text = substitute(substitute(a:text, "\r", '', 'g'), '<think>\_.\{-}</think>', '', 'g')
+  if text =~# '<think>'
+    return [v:null, 0]
+  endif
+  let lines = split(text, "\n", 1)
+  let open = match(lines, '^\s*```')
+  if open < 0
+    return [v:null, 0]
+  endif
+  let indent = matchstr(lines[open], '^\s*')
+  let code = []
+  let closed = 0
+  for line in lines[open + 1 :]
+    if line =~# '^\s*```\s*$'
+      let closed = 1
+      break
+    endif
+    call add(code, line[: strlen(indent) - 1] ==# indent ? line[strlen(indent) :] : line)
+  endfor
+  if !closed && !empty(code) && code[-1] =~# '^\s*`'
+    call remove(code, -1)
+  endif
+  return [code, closed]
+endfunction
+
+" The indentation of the least indented line that isn't blank, or ''.
+function! s:indent(lines) abort
+  let best = v:null
+  for line in a:lines
+    if line =~# '\S'
+      let i = matchstr(line, '^\s*')
+      if best is v:null || strdisplaywidth(i) < strdisplaywidth(best)
+        let best = i
+      endif
+    endif
+  endfor
+  return best is v:null ? '' : best
+endfunction
+
+" Tidy the model's code to fit: its indentation if it left that off, and no
+" blank lines at the end that the lines it replaces didn't have.
+function! s:fit(code, e) abort
+  let code = copy(a:code)
+  let blank_end = !empty(a:e.sent) && a:e.sent[-1] !~# '\S'
+  while len(code) > 1 && code[-1] !~# '\S' && !blank_end
+    call remove(code, -1)
+  endwhile
+  if !empty(a:e.indent) && empty(s:indent(code))
+    call map(code, {_, l -> l =~# '\S' ? a:e.indent . l : l})
+  endif
+  return code
+endfunction
+
+" The reply is in: put its code into the file, unless you're typing there.
+function! s:edit_done(interrupted) abort
+  let e = s:edit
+  let s:edit = {}
+  let s:busy = 0
+  redrawstatus!
+  let [code, closed] = s:parse_code(e.reply)
+  if code is v:null || (a:interrupted && !closed)
+    call s:edit_clear(e)
+    if code is v:null && !a:interrupted && e.reply =~# '\S'
+      call s:open_bar(0)
+      call s:say(['', 'Assistant:'] + split(trim(e.reply), "\n", 1) + [''], 'bot')
+      call s:echo('chitchat: no code came back; the reply is in the chat bar')
+    else
+      call s:echo('chitchat: edit stopped')
+    endif
+    return
+  endif
+  if bufnr('') == e.buf && mode() =~# '^[iR]'
+    let s:landing = [e, code]
+    execute 'autocmd chitchat_edit InsertLeave <buffer=' . e.buf . '> ++once call s:land_later()'
+    call s:echo('chitchat: the change goes in when you leave Insert mode')
+    return
+  endif
+  call s:land(e, code)
+endfunction
+
+function! s:land_later() abort
+  let [e, code] = s:landing
+  let s:landing = []
+  call s:land(e, code)
+endfunction
+
+function! s:land(e, code) abort
+  let e = a:e
+  let lnum = s:anchor_line(e)
+  call s:edit_clear(e)
+  let start = e.above ? lnum : e.insert ? lnum + 1 : lnum - len(e.sent) + 1
+  let code = s:fit(a:code, e)
+  if !lnum || empty(win_findbuf(e.buf))
+        \ || getbufline(e.buf, start, start + len(e.sent) - 1) !=# e.sent
+    call setreg('"', code, 'l')
+    call s:echo(printf('chitchat: those lines changed while I wrote, so the %d new lines'
+          \ . ' are yanked instead (p pastes them)', len(code)), 'WarningMsg')
+    return
+  endif
+  if code ==# e.sent
+    call s:echo('chitchat: no change needed')
+    return
+  endif
+  if !get(g:, 'chitchat_edit_inline', 1)
+    call s:preview({'buf': e.buf, 'start': start, 'end': start + len(e.sent) - 1}, code)
+    return
+  endif
+  call s:propose(e, start, code)
+endfunction
+
+" Remove the edit's anchor, ghost, note and Ctrl-C mapping.
+function! s:edit_clear(e) abort
+  if !bufexists(a:e.buf)
+    return
+  endif
+  if has('textprop')
+    call prop_remove({'type': 'chitchat_anchor', 'bufnr': a:e.buf, 'id': a:e.id, 'all': 1})
+    call prop_remove({'type': 'chitchat_ghost', 'bufnr': a:e.buf, 'all': 1})
+    call prop_remove({'type': 'chitchat_note', 'bufnr': a:e.buf, 'all': 1})
+  endif
+  call s:in_buf(a:e.buf, 'call s:unmap("<C-c>")')
+endfunction
+
+" Run {cmd} with {buf} as the current buffer. 0 if it isn't in a window.
+function! s:in_buf(buf, cmd) abort
+  if bufnr('') == a:buf
+    execute a:cmd
+    return 1
+  endif
+  let win = get(win_findbuf(a:buf), 0, 0)
+  if win
+    call win_execute(win, a:cmd)
+  endif
+  return win != 0
+endfunction
+
+function! s:changenr(buf) abort
+  let s:cn = -1
+  call s:in_buf(a:buf, 'let s:cn = changenr()')
+  return s:cn
+endfunction
+
+" Map {lhs} in this buffer for now, remembering any mapping of its own that
+" it hides; s:unmap() puts that back.
+function! s:map(lhs, rhs) abort
+  let b:chitchat_maps = get(b:, 'chitchat_maps', {})
+  if !has_key(b:chitchat_maps, a:lhs)
+    let old = maparg(a:lhs, 'n', 0, 1)
+    let b:chitchat_maps[a:lhs] = get(old, 'buffer', 0) ? old : {}
+  endif
+  execute 'nnoremap <buffer> <silent> <nowait> ' . a:lhs . ' ' . a:rhs
+endfunction
+
+function! s:unmap(lhs) abort
+  let saved = get(get(b:, 'chitchat_maps', {}), a:lhs, v:null)
+  if saved is v:null
+    return
+  endif
+  silent! execute 'nunmap <buffer> ' . a:lhs
+  if !empty(saved) && exists('*mapset')
+    call mapset('n', 0, saved)
+  endif
+  call remove(b:chitchat_maps, a:lhs)
+endfunction
+
+" Put {code} in place of the edit's lines, starting at {start}, and show it.
+" A refinement replaces the change on show, but is still shown against the
+" lines as they were first.
+function! s:propose(e, start, code) abort
+  let buf = a:e.buf
+  let p = a:e.refine ? get(s:proposals, buf, {}) : {}
+  if empty(p)
+    let p = {'buf': buf, 'start': a:start, 'orig': a:e.sent, 'current': a:e.sent,
+          \ 'states': {}, 'history': [], 'base': s:changenr(buf), 'undone': 0, 'drawn': -1}
+  endif
+  " Its own undo step, even if the reply lands while you're mid-change.
+  call s:in_buf(buf, 'let &undolevels = &undolevels')
+  call s:replace(buf, a:start, a:start + len(a:e.sent) - 1, a:code)
+  let p.current = a:code
+  let p.states[s:changenr(buf)] = a:code
+  call add(p.history, a:e.text)
+  let s:proposals[buf] = p
+  call s:in_buf(buf, 'call s:proposal_keys()')
+  call s:render(buf)
+  let n = len(p.hunks)
+  if !n
+    call s:echo('chitchat: back as it was first · u undoes that')
+    return
+  endif
+  call s:echo(printf('chitchat: %d change%s · %s keeps · u undoes · ]c next · do reverts one · %s refines',
+        \ n, n == 1 ? '' : 's', s:key('<Leader>aa', ':CCApply'), s:key('<Leader>ae', ':CCEdit')))
+endfunction
+
+augroup chitchat_edit
+  autocmd!
+augroup END
+
+" While a change is on show, in its buffer.
+function! s:proposal_keys() abort
+  call s:map(']c', ':call chitchat#next_change(1)<CR>')
+  call s:map('[c', ':call chitchat#next_change(-1)<CR>')
+  call s:map('do', ':call chitchat#revert_change()<CR>')
+  if !get(g:, 'chitchat_no_mappings', 0)
+    call s:map('<Leader>ar', ':call chitchat#reject()<CR>')
+  endif
+  augroup chitchat_edit
+    autocmd! * <buffer>
+    autocmd TextChanged,TextChangedI <buffer> call s:changed(str2nr(expand('<abuf>')))
+    autocmd BufWritePost <buffer> call s:settle(str2nr(expand('<abuf>')), 'chitchat: change kept')
+  augroup END
+endfunction
+
+" Show the change: each hunk's new lines tinted with a sign, the lines it
+" replaced as virtual text just above them.
+function! s:render(buf) abort
+  let p = s:proposals[a:buf]
+  call s:unmark(a:buf)
+  let p.hunks = []
+  let last = get(get(getbufinfo(a:buf), 0, {}), 'linecount', 0)
+  let ts = getbufvar(a:buf, '&tabstop')
+  for h in s:hunks(p.orig, p.current)
+    let lnum = p.start + h.to_idx
+    if has('signs')
+      for k in range(h.to_count)
+        call sign_place(0, 'chitchat', 'chitchat_add', a:buf, {'lnum': lnum + k, 'priority': 20})
+      endfor
+    endif
+    if h.from_count && s:vtext
+      " Below the line before, not above the new lines: a line's sign and
+      " tint start on its first row, and should be on the new code.
+      let [at, where] = lnum > 1 ? [lnum - 1, 'below'] : [1, 'above']
+      for line in p.orig[h.from_idx : h.from_idx + h.from_count - 1]
+        call prop_add(at, 0, {'bufnr': a:buf, 'type': 'chitchat_old', 'text': s:shown(line, ts),
+              \ 'text_align': where, 'text_wrap': 'truncate'})
+      endfor
+    endif
+    " A deletion at the very end is marked on the last line, below it.
+    call add(p.hunks, extend(h, {'lnum': min([lnum, last]), 'after': lnum > last}))
+  endfor
+  if s:vtext && s:show_tip && !empty(p.hunks)
+    call prop_add(p.hunks[0].lnum, 0, {'bufnr': a:buf, 'type': 'chitchat_note',
+          \ 'text': s:key('<Leader>aa', ':CCApply') . ' keeps · u undoes · do reverts one · ]c next',
+          \ 'text_align': 'right', 'text_padding_left': 3, 'text_wrap': 'truncate'})
+  endif
+  let p.drawn = s:changenr(a:buf)
+endfunction
+
+function! s:unmark(buf) abort
+  if has('signs')
+    call sign_unplace('chitchat', {'buffer': a:buf})
+  endif
+  if has('textprop')
+    call prop_remove({'type': 'chitchat_old', 'bufnr': a:buf, 'all': 1})
+    call prop_remove({'type': 'chitchat_note', 'bufnr': a:buf, 'all': 1})
+  endif
+endfunction
+
+" The buffer changed: an undo or redo through the change's own steps shows
+" that step; undoing it all hides the marks until Ctrl-R; anything else
+" means you've moved on, so the change is yours.
+function! s:changed(buf) abort
+  let p = get(s:proposals, a:buf, {})
+  if empty(p)
+    return
+  endif
+  let cn = changenr()
+  if has_key(p.states, cn)
+    if cn != p.drawn || p.undone
+      let p.current = p.states[cn]
+      let p.undone = 0
+      call s:render(a:buf)
+    endif
+  elseif cn == p.base
+    if !p.undone
+      call s:unmark(a:buf)
+      let p.undone = 1
+      let p.drawn = -1
+      echo 'chitchat: change undone · Ctrl-R brings it back'
+    endif
+  else
+    call s:settle(a:buf, '')
+  endif
+endfunction
+
+" Stop showing the change in {buf}: what's in the file stays.
+function! s:settle(buf, msg) abort
+  if !has_key(s:proposals, a:buf)
+    return
+  endif
+  call remove(s:proposals, a:buf)
+  call s:unmark(a:buf)
+  call s:in_buf(a:buf, 'call s:proposal_unkeys()')
+  if !empty(a:msg)
+    call s:echo(a:msg)
+  endif
+endfunction
+
+function! s:proposal_unkeys() abort
+  for lhs in [']c', '[c', 'do', '<Leader>ar']
+    call s:unmap(lhs)
+  endfor
+  autocmd! chitchat_edit * <buffer>
+endfunction
+
+function! chitchat#keep() abort
+  call s:settle(bufnr(''), 'chitchat: change kept')
+endfunction
+
+function! chitchat#reject() abort
+  let p = get(s:proposals, bufnr(''), {})
+  if !empty(p) && !p.undone
+    execute 'silent undo ' . p.base
+    call s:changed(bufnr(''))
+  endif
+endfunction
+
+function! chitchat#next_change(dir) abort
+  let lnums = map(copy(get(get(s:proposals, bufnr(''), {}), 'hunks', [])), 'v:val.lnum')
+  let here = line('.')
+  let ahead = a:dir > 0 ? filter(copy(lnums), {_, l -> l > here})
+        \ : reverse(filter(copy(lnums), {_, l -> l < here}))
+  if empty(ahead)
+    echo 'chitchat: no more changes ' . (a:dir > 0 ? 'below' : 'above')
+    return
+  endif
+  normal! m'
+  call cursor(ahead[0], 1)
+  normal! ^
+  echo printf('chitchat: change %d of %d', index(lnums, ahead[0]) + 1, len(lnums))
+endfunction
+
+" Put back the lines the hunk under the cursor replaced.
+function! chitchat#revert_change() abort
+  let buf = bufnr('')
+  let p = get(s:proposals, buf, {})
+  let here = line('.')
+  for h in get(p, 'hunks', [])
+    if here >= h.lnum && here < h.lnum + max([h.to_count, 1])
+      let old = s:slice(p.orig, h.from_idx, h.from_count)
+      let p.current = s:slice(p.current, 0, h.to_idx) + old
+            \ + p.current[h.to_idx + h.to_count :]
+      let at = h.lnum + h.after
+      let &undolevels = &undolevels
+      call s:replace(buf, at, at + h.to_count - 1, old)
+      let p.states[changenr()] = p.current
+      if p.current ==# p.orig
+        call s:settle(buf, 'chitchat: nothing left of the change (u brings it back)')
+      else
+        call s:render(buf)
+        echo 'chitchat: put that one back (u undoes)'
+      endif
+      return
+    endif
+  endfor
+  echo 'chitchat: not on a change; ]c goes to the next one'
+endfunction
+
+" Echo {msg}, cut to fit, so a message from a callback never asks for Enter.
+function! s:echo(msg, ...) abort
+  execute 'echohl ' . (a:0 ? a:1 : 'None')
+  echo strcharpart(a:msg, 0, &columns - 13)
+  echohl None
+endfunction
+
+" {n} items of {list} from index {i}. (list[i : i - 1] is all of it when i is 0.)
+function! s:slice(list, i, n) abort
+  return a:n > 0 ? a:list[a:i : a:i + a:n - 1] : []
+endfunction
+
+" How {b} differs from {a}, line by line: a list of hunks, each
+" {from_idx, from_count, to_idx, to_count} (0-based), from the longest common
+" subsequence of the lines both keep. Past a few hundred lines that differ,
+" one hunk covers them all.
+function! s:hunks(a, b) abort
+  let [a, b] = [a:a, a:b]
+  let [p, n] = [0, min([len(a), len(b)])]
+  while p < n && a[p] ==# b[p]
+    let p += 1
+  endwhile
+  let s = 0
+  while s < n - p && a[-1 - s] ==# b[-1 - s]
+    let s += 1
+  endwhile
+  let [x, y] = [a[p : len(a) - s - 1], b[p : len(b) - s - 1]]
+  let [nx, ny] = [len(x), len(y)]
+  if !nx && !ny
+    return []
+  endif
+  if !nx || !ny || nx * ny > 40000
+    return [{'from_idx': p, 'from_count': nx, 'to_idx': p, 'to_count': ny}]
+  endif
+  " L[i][j]: length of the longest common subsequence of x[i:] and y[j:].
+  let L = map(range(nx + 1), {-> repeat([0], ny + 1)})
+  for i in range(nx - 1, -1, -1)
+    for j in range(ny - 1, -1, -1)
+      let L[i][j] = x[i] ==# y[j] ? L[i + 1][j + 1] + 1 : max([L[i + 1][j], L[i][j + 1]])
+    endfor
+  endfor
+  let [hunks, i, j, open] = [[], 0, 0, v:null]
+  while i < nx || j < ny
+    if i < nx && j < ny && x[i] ==# y[j]
+      if open isnot v:null
+        call add(hunks, {'from_idx': p + open[0], 'from_count': i - open[0],
+              \ 'to_idx': p + open[1], 'to_count': j - open[1]})
+        let open = v:null
+      endif
+      let [i, j] = [i + 1, j + 1]
+      continue
+    endif
+    if open is v:null
+      let open = [i, j]
+    endif
+    if j >= ny || (i < nx && L[i + 1][j] >= L[i][j + 1])
+      let i += 1
+    else
+      let j += 1
+    endif
+  endwhile
+  if open isnot v:null
+    call add(hunks, {'from_idx': p + open[0], 'from_count': nx - open[0],
+          \ 'to_idx': p + open[1], 'to_count': ny - open[1]})
+  endif
+  return hunks
 endfunction
 
 " --- models, the server and keys ---
