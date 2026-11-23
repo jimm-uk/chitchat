@@ -151,6 +151,18 @@ def find_model_dir(name):
     return None
 
 
+def similar_models(name):
+    """Local MLX models whose name contains `name` (case aside, publisher
+    dropped), for a 'did you mean' when there's no exact match."""
+    want = os.path.basename(name.rstrip("/")).lower()
+    return [m for m in local_models() if want and want in os.path.basename(m).lower()]
+
+
+def did_you_mean(name):
+    near = similar_models(name)
+    return f"did you mean {' or '.join(near)}?" if near else "see /model"
+
+
 def mlx_python():
     """MLX_PYTHON, else this interpreter if it has mlx-lm (install.sh --mlx puts
     it in .venv, at the tested version), else the one behind mlx_lm.server."""
@@ -608,7 +620,11 @@ class Backend:
                     "It loads on your next message." if up else
                     "The server starts with your next message, or /server start now."))]
             self.use_api(arg)
-            return [("ok", f"Model: {arg} on {BASE_URL}")]
+            out = [("ok", f"Model: {arg} on {BASE_URL}")]
+            near = similar_models(arg)
+            if near:
+                out.append(("info", f"For local MLX, /model {' or '.join(near)}."))
+            return out
 
         if cmd == "/models":
             client = OpenAI(base_url=BASE_URL, api_key=api_key()[0])
@@ -627,7 +643,7 @@ class Backend:
                 if name:
                     # Only a local name: /model would take anything else as a model id on BASE_URL.
                     out = (self.command("/model", name) if find_model_dir(name) else
-                           [("error", f"No local MLX model called {name}; see /model")])
+                           [("error", f"No local MLX model called {name}; {did_you_mean(name)}")])
                     if out[0][0] != "ok":
                         return out
                 elif not self.mlx:
