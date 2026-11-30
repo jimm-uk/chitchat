@@ -7,6 +7,7 @@ let s:job = v:null
 let s:buf = -1          " the chat buffer (a prompt buffer)
 let s:model = ''
 let s:models = []       " local MLX model names, for completion
+let s:memory = 'on'     " long-term memory: on, light or off
 let s:state = ''        " what the backend is busy with, e.g. loading model
 let s:busy = 0          " a reply is streaming
 let s:reply = ''        " text of the reply so far
@@ -24,10 +25,8 @@ let s:fresh = 0         " the edit operator was typed, not repeated with .
 let s:anchors = 0       " text property ids for edits
 
 let s:PROMPT = 'You: '
-let s:HELP = 'Type a question at "You:" and press Enter. Commands start with / at the same prompt:'
-      \ . ' /model [name], /models [filter], /server [start|stop], /key, /file on|off, /drop,'
-      \ . ' /apply, /yank, /new <name>, /load <id>, /list, /history, /clear, /quit.'
-      \ . ' Esc then g? lists keys; :help chitchat for more.'
+let s:HELP = 'Type a question at "You:" and press Enter. Commands start with / at the same'
+      \ . ' prompt: /help lists them, Esc then g? lists keys, :help chitchat tells you more.'
 let s:KEYS = [
       \ 'In the bar (Esc for Normal mode; i or A goes back to typing at the prompt):',
       \ '  [[ ]]     previous / next reply        yc   yank the code block under the cursor',
@@ -123,6 +122,9 @@ function! s:start() abort
   if exists('g:chitchat_max_context')
     let env.CHITCHAT_MAX_CONTEXT = string(g:chitchat_max_context)
   endif
+  if exists('g:chitchat_memory')
+    let env.MEMORY = g:chitchat_memory
+  endif
   let s:job = job_start([s:python(), '-u', s:root . '/chitchat_vim.py'], {
         \ 'mode': 'nl', 'cwd': getcwd(), 'env': env, 'noblock': 1,
         \ 'out_cb': function('s:on_out'), 'err_cb': function('s:on_err'),
@@ -154,10 +156,12 @@ function! s:on_out(ch, line) abort
   if type ==# 'ready'
     let s:model = msg.model
     let s:models = get(msg, 'models', [])
+    let s:memory = get(msg, 'memory', 'on')
     call s:say('Using ' . s:model . '. ' . s:HELP, 'info')
     redrawstatus!
   elseif type ==# 'model'
     let s:model = msg.model
+    let s:memory = get(msg, 'memory', s:memory)
     redrawstatus!
   elseif type ==# 'state'
     let s:state = msg.text
@@ -409,7 +413,8 @@ function! chitchat#statusline() abort
   let sel = empty(s:pending_sel) ? '' :
         \ printf(' · lines %d-%d attached', s:pending_sel.start, s:pending_sel.end)
   let file = s:send_file ? '' : ' · file not sent'
-  let left = ' ChitChat' . (empty(s:model) ? '' : ' · ' . s:model) . state . sel . file
+  let mem = s:memory ==# 'on' ? '' : ' · memory ' . s:memory
+  let left = ' ChitChat' . (empty(s:model) ? '' : ' · ' . s:model) . mem . state . sel . file
   let tip = s:show_tip && !empty(s:tip) ? '%<%=' . substitute(s:tip, '%', '%%', 'g') . ' ' : ''
   return substitute(left, '%', '%%', 'g') . tip
 endfunction
@@ -530,8 +535,6 @@ function! s:command(text) abort
   elseif cmd ==# '/file'
     let s:send_file = arg ==# 'on' ? 1 : arg ==# 'off' ? 0 : !s:send_file
     call s:say('File ' . (s:send_file ? 'sent' : 'not sent') . ' with messages.', 'info')
-  elseif cmd ==# '/help' || cmd ==# '/?'
-    call s:say([s:HELP] + s:KEYS, 'info')
   elseif cmd ==# '/keys'
     call s:say(s:KEYS, 'info')
   elseif cmd ==# '/yank'

@@ -140,6 +140,8 @@ function! Test() abort
   call feedkeys("jjVj\\aeupper\<CR>", 'xt')
   call Wait()
   call assert_equal(['A', 'B', 'C', 'D'], getline(1, '$'))
+  " The status line says when memory is less than on (the fake runs it light).
+  call assert_match('memory light', chitchat#statusline())
 endfunction
 
 try

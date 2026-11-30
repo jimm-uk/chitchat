@@ -5,6 +5,7 @@ needed, and your own settings and chats are never touched.
 """
 
 import io
+import json
 import shutil
 import os
 import subprocess
@@ -57,7 +58,21 @@ class Core(unittest.TestCase):
         return out
 
     def test_help(self):
-        self.assertIn("/quit", self.levels("/help")[0][1])
+        text = "\n".join(t for _, t in self.levels("/help"))
+        self.assertIn("/quit", text)
+        self.assertIn("leave chitchat", text)
+        self.assertNotIn("/yank", text)  # Vim's own
+
+    def test_help_in_vim(self):
+        # The bar asks chitchat_vim.py, which lists Vim's commands too.
+        sent = '{"cmd": "command", "text": "/help"}\n'
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "chitchat_vim.py")],
+                             input=sent, capture_output=True, text=True, timeout=30,
+                             env={**os.environ, **ENV}).stdout
+        text = "\n".join(m.get("text", "") for m in map(json.loads, out.splitlines()))
+        for line in core.help_lines(vim=True):
+            self.assertIn(line, text)
+        self.assertIn("/yank", text)
 
     def test_threads(self):
         self.levels("/new smoke")

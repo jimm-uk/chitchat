@@ -5,6 +5,9 @@
 #
 #   ./install.sh           install, or update after a git pull
 #   ./install.sh --mlx     also install mlx-lm, for models on your Mac
+#   ./install.sh --memory  also fetch the text encoder memory uses to find
+#                          things by meaning (with --mlx; 1.2 GB downloads,
+#                          290 MB is kept in ~/models, no caches left behind)
 #   ./install.sh --update  move every package to its latest release, and
 #                          record the new versions (check git diff, then test)
 #
@@ -28,13 +31,15 @@ BIN_DIR=$HOME/.local/bin
 VIM_PACK=$HOME/.vim/pack/plugins/start
 PYTHON=${PYTHON:-python3}
 MLX=0
+MEMORY=0
 UPDATE=0
 
 for arg in "$@"; do
   case $arg in
     --mlx) MLX=1 ;;
+    --memory) MLX=1; MEMORY=1 ;;
     --update) UPDATE=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)" >&2; exit 2 ;;
   esac
 done
@@ -90,6 +95,21 @@ else
     -c "$ROOT/constraints.txt"
   say "installed the tested versions"
   if [ "$MLX" = 1 ]; then say "(with mlx-lm)"; fi
+fi
+
+# --- Memory's text encoder ----------------------------------------------------
+if [ "$MLX" = 1 ]; then
+  step "Memory"
+  ENCODER=$(cd "$ROOT" && "$VPY" -c 'import chitchat_core as c; print(c.encoder_dir())' 2>/dev/null || true)
+  if [ -n "$ENCODER" ] && [ -f "$ENCODER/config.json" ]; then
+    say "the text encoder is in $ENCODER"
+  elif [ "$MEMORY" = 1 ]; then
+    say "fetching the text encoder (1.2 GB; 290 MB is kept)..."
+    (cd "$ROOT" && "$VPY" chitchat_embed.py fetch) | sed 's/^/  /'
+  else
+    say "facts are matched by words for now. To find them by meaning (about 20 ms a"
+    say "message, 290 MB beside your model): ./install.sh --memory"
+  fi
 fi
 
 # --- Settings and conversations ---------------------------------------------

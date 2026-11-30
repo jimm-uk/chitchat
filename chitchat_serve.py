@@ -18,11 +18,16 @@ idle for --idle minutes. Compared with mlx_lm.server it:
     leaves out
   * GET /v1/status says what's loaded and when it unloads; POST /v1/shutdown
     stops it
+  * POST /v1/embeddings serves chitchat's long-term memory: the text encoder
+    in --embed-model (see chitchat_embed.py) loads on the first request and
+    stays beside the chat model (about 290 MB). Besides the usual "input", it
+    takes "input_type": "query" or "document"
 
 usage: chitchat_serve.py --model DIR [--host 127.0.0.1] [--port 8080]
                          [--idle MINUTES] [--chat-template-args JSON]
-Only chat completions are served (no tools, images or logprobs): for those,
-use mlx_lm.server (MLX_SERVER=mlx_lm).
+                         [--embed-model DIR]
+Only chat completions and embeddings are served (no tools, images or
+logprobs): for those, use mlx_lm.server (MLX_SERVER=mlx_lm).
 
 Author: Jim Morrish
 License: MIT
@@ -55,6 +60,8 @@ ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--port", type=int, default=8080)
 ap.add_argument("--idle", type=float, default=15, help="minutes idle before exiting (0: never)")
 ap.add_argument("--chat-template-args", default='{"enable_thinking":false}')
+ap.add_argument("--embed-model", default=os.path.expanduser("~/models/embeddinggemma-2-text"),
+                help="text encoder for /v1/embeddings, loaded when first asked for")
 args = ap.parse_args()
 TEMPLATE_ARGS = json.loads(args.chat_template_args)
 SLOTS = int(os.environ.get("MLX_SLOTS", "3"))
@@ -199,7 +206,27 @@ class Model:
         return best, full[len(base):], reused
 
 
+class Embedder:
+    """The text encoder, loaded on first use (on the worker thread, like all MLX work)."""
+
+    def __init__(self):
+        self.encoder = None
+
+    def embed(self, texts, kind):
+        if self.encoder is None:
+            if not (Path(args.embed_model) / "config.json").is_file():
+                raise ValueError(f"no text encoder at {args.embed_model}; fetch it with: "
+                                 f"{Path(__file__).parent / '.venv/bin/python'} "
+                                 f"{Path(__file__).parent / 'chitchat_embed.py'} fetch")
+            from chitchat_embed import Encoder
+            t0 = time.monotonic()
+            self.encoder = Encoder(args.embed_model)
+            log(f"text encoder loaded in {time.monotonic() - t0:.1f}s")
+        return self.encoder.embed(texts, kind)
+
+
 MODEL = Model()
+EMBED = Embedder()
 JOBS = queue.Queue()
 BUSY = threading.Event()
 LAST_USED = [time.monotonic()]
@@ -216,6 +243,16 @@ def worker():
         job = JOBS.get()
         BUSY.set()
         body, out = job["body"], job["out"]
+        if job.get("kind") == "embed":
+            try:
+                out.put(("done", EMBED.embed(body["texts"], body["kind"])))
+            except Exception as e:
+                log(f"embeddings: {type(e).__name__}: {e}")
+                out.put(("error", str(e)))
+            finally:
+                LAST_USED[0] = time.monotonic()
+                BUSY.clear()
+            continue
         try:
             MODEL.use(body.get("model"))
             g = MODEL.gen
@@ -292,7 +329,8 @@ class Handler(BaseHTTPRequestHandler):
                             "idle_minutes": args.idle,
                             "unloads_in_s": None if BUSY.is_set() or left is None else round(left),
                             "memory_gb": round(mx.get_active_memory() / GB, 1),
-                            "conversations": len(MODEL.slots)})
+                            "conversations": len(MODEL.slots),
+                            "embedder": EMBED.encoder.name if EMBED.encoder else None})
         else:
             self.send_json({"error": {"message": "not found"}}, 404)
 
@@ -303,6 +341,8 @@ class Handler(BaseHTTPRequestHandler):
             log("asked to stop")
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
+        if path == "/v1/embeddings":
+            return self.embeddings()
         if path != "/v1/chat/completions":
             return self.send_json({"error": {"message": "not found"}}, 404)
         try:
@@ -365,6 +405,29 @@ class Handler(BaseHTTPRequestHandler):
                                      "message": {"role": "assistant", "content": text}}]})
         except (BrokenPipeError, ConnectionResetError):
             job["cancel"] = True  # the client went away (Ctrl-C): stop generating
+
+
+    def embeddings(self):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            texts = body["input"]
+            texts = [texts] if isinstance(texts, str) else texts
+            assert texts and all(isinstance(t, str) for t in texts)
+            kind = body.get("input_type", "document")
+            assert kind in ("query", "document")
+        except (ValueError, KeyError, AssertionError, TypeError):
+            return self.send_json({"error": {"message": "expected JSON with input: a string or"
+                                             " a list of them"}}, 400)
+        LAST_USED[0] = time.monotonic()
+        job = {"kind": "embed", "body": {"texts": texts, "kind": kind}, "out": queue.Queue()}
+        JOBS.put(job)
+        kind, val = job["out"].get()
+        if kind == "error":
+            return self.send_json({"error": {"message": val}}, 500)
+        self.send_json({"object": "list", "model": EMBED.encoder.name,
+                        "threshold": EMBED.encoder.threshold, "data": [
+                            {"object": "embedding", "index": i, "embedding": v}
+                            for i, v in enumerate(val)]})
 
 
 class Server(ThreadingHTTPServer):

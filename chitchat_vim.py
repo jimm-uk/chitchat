@@ -16,16 +16,20 @@ the conversation. A file with "private": true sends only the selected lines.
 SIGINT interrupts the reply in progress.
 
 The backend answers with {"type": ...}:
-  ready {model, models} · model {model} · state {text} · info {level, text}
-  · start · chunk {text} · done {interrupted} · cancelled (no reply is coming)
+  ready {model, models, memory} · model {model, memory} · state {text}
+  · info {level, text} · start · chunk {text} · done {interrupted}
+  · cancelled (no reply is coming)
 model is the label of the model in use (sent again whenever it may have changed),
-models the local MLX model names, state "" or what it's busy with (e.g. loading).
+models the local MLX model names, memory "on", "light" or "off" (set by
+MEMORY, which Vim takes from g:chitchat_memory), state "" or what it's busy
+with (e.g. loading).
 
 Author: Jim Morrish
 License: MIT
 """
 
 import atexit
+import difflib
 import json
 import os
 import re
@@ -37,9 +41,11 @@ import chitchat_core as core
 MAX_CONTEXT = int(os.getenv("CHITCHAT_MAX_CONTEXT", 24000))  # characters of file sent
 
 SYSTEM_PROMPT = """You are a pair programmer working with the user inside the Vim editor.
-You can see the file they are editing, with line numbers added (the numbers are not
-part of the file). Be concise and practical: explain, review, debug and suggest
-improvements, referring to line numbers where it helps.
+Their messages come with the file they are editing, in a <file> block: the whole
+file (with line numbers added, which are not part of the file) when you first see
+it, then a unified diff whenever they change it. Keep track of its current state.
+Be concise and practical: explain, review, debug and suggest improvements,
+referring to line numbers where it helps.
 When you propose a code change, put the complete replacement code in a fenced code
 block, without line numbers. If the user attached a selection, a single code block
 in your reply should be a drop-in replacement for exactly the selected lines,
@@ -90,9 +96,16 @@ def visible_range(lines, centre):
     return lo, hi
 
 
+def where(f):
+    """The cursor line, and unsaved changes: the part of the file's
+    description that changes most often, so it goes last."""
+    return (f"Cursor on line {f.get('cursor', 1)}."
+            + (" The file has unsaved changes." if f.get("modified") else ""))
+
+
 def file_context(f, sel):
-    """System-prompt text describing the file being edited. Nothing for a
-    private file: then only the selected lines are sent (see question)."""
+    """System-prompt text describing the file being edited, for an edit.
+    Nothing for a private file: then only the selected lines are sent."""
     if not f or not f.get("lines") or f.get("private"):
         return ""
     lines, name = f["lines"], f.get("name") or "[No Name]"
@@ -100,10 +113,58 @@ def file_context(f, sel):
     centre = (sel["start"] + sel["end"]) // 2 if sel else f.get("cursor", 1)
     lo, hi = visible_range(lines, centre)
     shown = "" if (lo, hi) == (1, len(lines)) else f" Showing lines {lo}-{hi} only."
-    unsaved = " It has unsaved changes." if f.get("modified") else ""
-    return (f"\n\nThe user is editing `{name}` ({ft or 'plain text'}, {len(lines)} lines), "
-            f"cursor on line {f.get('cursor', 1)}.{unsaved}{shown}\n\n"
-            f"```{ft}\n{numbered(lines, lo, hi)}\n```")
+    return (f"\n\nThe user is editing `{name}` ({ft or 'plain text'}, {len(lines)} lines).{shown}\n\n"
+            f"```{ft}\n{numbered(lines, lo, hi)}\n```\n{where(f)}")
+
+
+class View:
+    """What the model has seen of a file: lines lo-hi of `lines`, as they were."""
+
+    def __init__(self, name, filetype, lines, lo, hi):
+        self.name, self.filetype, self.lines, self.lo, self.hi = name, filetype, tuple(lines), lo, hi
+
+    @property
+    def full(self):
+        return (self.lo, self.hi) == (1, len(self.lines))
+
+    def render(self, status=""):
+        """The file, numbered, in a <file> block."""
+        shown = "" if self.full else f" Showing lines {self.lo}-{self.hi} only."
+        return (f"<file>\nThe user is editing `{self.name}` ({self.filetype or 'plain text'}, "
+                f"{len(self.lines)} lines).{shown}\n\n```{self.filetype}\n"
+                f"{numbered(self.lines, self.lo, self.hi)}\n```"
+                + (f"\n{status}" if status else "") + "\n</file>\n\n")
+
+
+def file_note(chat, f, sel):
+    """The file, to go with your message: whole the first time (or the part
+    around the cursor, for a big one), then only what's changed since the model
+    last saw it. Returns (note, view): the view is None when the model already
+    knows it all. Nothing for a private file: then only the selected lines are
+    sent (see question).
+
+    The note stays in the conversation, which is only ever added to, so the
+    server needn't read it all again on the next turn."""
+    if not f or not f.get("lines") or f.get("private"):
+        return "", None
+    lines, name = f["lines"], f.get("name") or "[No Name]"
+    ft = f.get("filetype") or ""
+    centre = (sel["start"] + sel["end"]) // 2 if sel else f.get("cursor", 1)
+    lo, hi = visible_range(lines, centre)
+    view = View(name, ft, lines, lo, hi)
+    seen = chat.known_view()
+    if seen is None or seen.name != name:
+        return view.render(where(f)), view
+    if seen.lines == view.lines and seen.lo <= lo and hi <= seen.hi:
+        return f"<file>\n`{name}` is as you last saw it. {where(f)}\n</file>\n\n", None
+    if seen.full and view.full:
+        diff = "\n".join(list(difflib.unified_diff(seen.lines, view.lines, lineterm="", n=2))[2:])
+        whole = view.render(where(f))
+        if len(diff) < 0.4 * len(whole):
+            return (f"<file>\n`{name}` has changed since you last saw it (the @@ lines give the new"
+                    f" line numbers):\n\n```diff\n{diff}\n```\n{where(f)}\n</file>\n\n"), view
+        return whole, view
+    return view.render(where(f)), view
 
 
 def question(text, f, sel):
@@ -135,7 +196,7 @@ def edit_messages(chat, msg):
     if history:
         where += ("\n\nEarlier instructions for these lines, already applied to them:\n"
                   + "\n".join(f"- {h}" for h in history))
-    system = EDIT_PROMPT + file_context(f, {"start": start, "end": max(start, end)})
+    system = EDIT_PROMPT + chat.lessons_block() + file_context(f, {"start": start, "end": max(start, end)})
     talk = chat.recent()
     if talk:
         system += ("\n\nYour recent conversation with the user, in case the instruction "
@@ -192,7 +253,8 @@ def reply(chat, msg, turn):
     if msg["cmd"] == "edit":
         pieces = until_code_ends(chat.stream_once(edit_messages(chat, msg)))
     else:
-        pieces = chat.stream(question(msg["text"], f, sel), file_context(f, sel))
+        note, view = file_note(chat, f, sel)
+        pieces = chat.stream(question(msg["text"], f, sel), note, said=msg["text"], view=view)
     send(type="start")
     turn["started"] = True
     try:
@@ -219,9 +281,11 @@ def chat_turn(chat, msg):
     finally:
         if not turn["ended"]:
             send(type="done", interrupted=True) if turn["started"] else send(type="cancelled")
-    if ok and msg["cmd"] == "chat" and chat.needs_compact():
-        info("Updating long-term memory...")
-        chat.compact()
+    if ok and msg["cmd"] == "chat":
+        if chat.needs_compact():
+            info("Updating long-term memory...")
+        for level, text in chat.after_reply():
+            info(text, level)
 
 
 def main():
@@ -250,7 +314,8 @@ def main():
         info(core.key_advice(path, kind), "warn")
     send(type="state", text="")
     chat = core.Chat(backend, system_prompt=SYSTEM_PROMPT)
-    send(type="ready", model=backend.label, models=core.local_models())
+    chat.warm()
+    send(type="ready", model=backend.label, models=core.local_models(), memory=chat.memory.mode)
 
     while True:
         try:
@@ -265,13 +330,17 @@ def main():
                     info(text, level)
             elif msg["text"].split()[0].lower() == "/quit":
                 break
+            elif msg["text"].split()[0].lower() in ("/help", "/?"):
+                for text in core.help_lines(vim=True):
+                    info(text)
+                info("Esc then g? (or /keys) lists keys; :help chitchat tells you more.")
             else:
                 try:
                     for level, text in chat.command(msg["text"]):
                         info(text, level)
                 finally:
                     send(type="state", text="")
-                    send(type="model", model=backend.label)
+                    send(type="model", model=backend.label, memory=chat.memory.mode)
         except KeyboardInterrupt:
             continue  # an interrupt with nothing to interrupt
         except Exception as e:

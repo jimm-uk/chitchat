@@ -10,6 +10,9 @@ One-shot use, for quick questions (nothing is saved):
     git diff | chitchat "summarise this"
     chitchat < notes.txt
 
+Long-term memory is on unless you say otherwise: --light uses only the
+lessons it has learned, and --no-memory none at all (see chitchat_memory.py).
+
 Author: Jim Morrish
 License: MIT
 """
@@ -144,28 +147,33 @@ def reply(chat, text):
         return
     if chat.needs_compact():
         console.print("[cyan]Updating long-term memory...[/cyan]")
-        try:
-            chat.compact()
-        except KeyboardInterrupt:
-            console.print("[cyan]Skipped; it'll try again after the next reply.[/cyan]")
+    try:
+        show(chat.after_reply())
+    except KeyboardInterrupt:
+        console.print("[cyan]Skipped; it'll try again after the next reply.[/cyan]")
 
 
-def banner(label):
+def banner(label, memory="on"):
     """Title on the left, the command hints right-aligned beside it."""
     top = Table.grid(expand=True, padding=(0, 2))
     top.add_column(no_wrap=True)
     top.add_column(justify="right")
-    top.add_row(Text(f"--- Chat Started ({label}) ---", style="bold bright_green"),
+    note = "" if memory == "on" else f", memory {memory}"
+    top.add_row(Text(f"--- Chat Started ({label}{note}) ---", style="bold bright_green"),
                 Text(core.COMMANDS, style=INFO))
     console.print(top)
 
 
-USAGE = """usage: chitchat                 chat (type /help for commands)
-       chitchat QUESTION...       ask once, print the answer and exit
-       ... | chitchat [QUESTION]  ask about what's piped in"""
+USAGE = """usage: chitchat [--light | --no-memory]   chat (type /help for commands)
+       chitchat [...] QUESTION...         ask once, print the answer and exit
+       ... | chitchat [...] [QUESTION]    ask about what's piped in
+
+  --light      memory's lessons only: nothing searched or learned
+  --no-memory  no memory, and nothing saved"""
+FLAGS = {"--light": "light", "--no-memory": "off"}
 
 
-def one_shot(question):
+def one_shot(question, memory_mode=None):
     """Answer one question and exit. Piped input goes with it. Notices go to
     stderr, so stdout is just the answer: Markdown in a terminal, plain text
     in a pipe. Nothing is saved, and a server that's already up is reused."""
@@ -177,7 +185,7 @@ def one_shot(question):
         sys.exit(USAGE)
     out = Console()
     console = Console(stderr=True)  # start() and friends print here
-    chat = core.Chat(start())
+    chat = core.Chat(start(), memory_mode=memory_mode, keep=False)
     if not ensure_server(chat.backend):
         sys.exit(1)
     shown = ""
@@ -204,12 +212,16 @@ def main():
     if args and args[0] in ("-h", "--help"):
         print(USAGE)
         return
+    mode = None
+    while args and args[0] in FLAGS:
+        mode = FLAGS[args.pop(0)]
     if args or not sys.stdin.isatty():
-        one_shot(" ".join(args))
+        one_shot(" ".join(args), mode)
         return
     core.init_db()
-    chat = core.Chat(start())
-    banner(chat.backend.label)
+    chat = core.Chat(start(), memory_mode=mode)
+    chat.warm()
+    banner(chat.backend.label, chat.memory.mode)
 
     while True:
         try:

@@ -1,6 +1,7 @@
 """
 Shared engine for chitchat: configuration, the optional local MLX server,
-SQLite thread storage, the rolling summary and streaming replies.
+SQLite thread storage, the rolling summary, long-term memory (see
+chitchat_memory.py) and streaming replies.
 
 Used by chitchat.py (terminal chat) and chitchat_vim.py (the Vim plugin backend).
 
@@ -17,6 +18,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import threading
 import sys
 import time
 import urllib.error
@@ -27,6 +29,8 @@ from urllib.parse import urlparse
 from dotenv import dotenv_values, load_dotenv
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
+
+import chitchat_memory as memory
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -57,7 +61,11 @@ BASE_URL = os.getenv("BASE_URL", "http://localhost:1234/v1")
 DB_FILE = os.path.expanduser(os.getenv("CHITCHAT_DB") or (
     LEGACY_DB if os.path.exists(LEGACY_DB) and not os.path.exists(os.path.join(DATA_DIR, "chitchat.db"))
     else os.path.join(DATA_DIR, "chitchat.db")))
-SUMMARIZE_THRESHOLD = 8
+# How much conversation is sent as it is, in characters (about 10,000 tokens).
+# Past that, the older half is folded into the running summary. Folding
+# changes the start of the conversation, which the server has to read again,
+# so it's done rarely, and that reading is done straight after, in the background.
+HISTORY_CHARS = int(os.getenv("HISTORY_CHARS", 40000))
 MODEL_NAME = os.getenv("MODEL_NAME", "google/gemma-3-1b")
 MODEL_TEMP = float(os.getenv("MODEL_TEMP", 0.8))
 KEYCHAIN_SERVICE = "chitchat"
@@ -82,6 +90,14 @@ MLX_LOG = os.path.join(STATE_DIR, "mlx.log")
 SERVER_START = os.getenv("SERVER_START")
 SERVER_STOP = os.getenv("SERVER_STOP")
 SERVER_LOG = os.path.join(STATE_DIR, "server.log")
+
+# Long-term memory (see chitchat_memory.py): on, light or off. It's only used
+# with models on your Mac unless MEMORY_CLOUD=on. EMBED_MODEL is the text
+# encoder chitchat's MLX server uses to find memories by meaning: a folder,
+# or a name under MLX_MODELS_ROOT (chitchat_embed.py fetch puts it there).
+MEMORY = os.getenv("MEMORY", "on").strip().lower()
+MEMORY_CLOUD = os.getenv("MEMORY_CLOUD", "off").strip().lower() in ("on", "1", "yes", "true")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "embeddinggemma-2-text")
 
 
 def private_dir(path):
@@ -124,10 +140,69 @@ def notes():
 
 EMPTY = "No previous history."
 COMMANDS = (
-    "Commands: /new <name>, /load <id>, /list, /rm <id>, /history, /export [file], /clear,"
-    " /model [name], /models [filter], /server [start [model]|stop], /key [status|forget],"
-    " /help, /quit"
+    "Commands: /new <name>, /resume [words], /load <id>, /list [all], /rm <id>, /history,"
+    " /export [file], /clear, /remember <fact>, /lesson <rule>, /memories [words],"
+    " /forget <id>, /memory [on|light|off], /model [name], /models [filter],"
+    " /server [start [model]|stop], /key [status|forget], /help, /quit"
 )
+# What /help lists, in the terminal and in Vim: (heading, [(command, what it
+# does)]). Rows marked VIM are Vim's own, so the terminal leaves them out.
+VIM = "vim"
+HELP = [
+    ("Conversations", [
+        ("/resume [words]", "back to your last conversation, or the one about those words"),
+        ("/new <name>", "start a new conversation, with a name of your own"),
+        ("/list [all]", "list conversations (the latest 20, or all)"),
+        ("/load <id>", "resume a conversation"),
+        ("/rm <id>", "delete one"),
+        ("/history", "show this conversation"),
+        ("/export [file]", "save it as Markdown"),
+        ("/clear", "start afresh; the saved conversation is kept as it was"),
+    ]),
+    ("Your file", [
+        ("/file on|off", "send the file with your messages, or don't", VIM),
+        ("/drop", "detach the lines you selected", VIM),
+        ("/apply", "show the last reply's code over your file as a diff", VIM),
+        ("/yank", "copy the last reply's code (or the whole reply)", VIM),
+    ]),
+    ("Memory", [
+        ("/remember <fact>", "keep a fact, brought up when it's relevant"),
+        ("/lesson <how>", "keep a lesson, followed in every chat"),
+        ("/memories [words]", "what chitchat remembers"),
+        ("/forget <id>", "remove one"),
+        ("/memory [on|light|off]", "how much memory is used, and how facts are found"),
+    ]),
+    ("Models and server", [
+        ("/model [name]", "show the model, or switch"),
+        ("/models [filter]", "list the models on BASE_URL, e.g. /models qwen"),
+        ("/server", "is the server up, which model, and when it unloads"),
+        ("/server start [name]", "start the local server, optionally with a new model"),
+        ("/server stop", "stop it and free its memory"),
+        ("/key", "save an API key, typed hidden"),
+        ("/key status", "which key is in use (its last 4 characters only)"),
+        ("/key forget", "remove the saved key"),
+    ]),
+    ("", [
+        ("/help", "this list"),
+        ("/keys", "the keys you can use in the bar", VIM),
+        ("/quit", "leave chitchat"),
+    ]),
+]
+
+
+def help_lines(vim=False):
+    """HELP as aligned lines, each command then what it does; with `vim`,
+    Vim's own commands too."""
+    groups = [(heading, [r[:2] for r in rows if vim or VIM not in r[2:]])
+              for heading, rows in HELP]
+    groups = [g for g in groups if g[1]]
+    width = max(len(c) for _, rows in groups for c, _ in rows) + 2
+    out = []
+    for heading, rows in groups:
+        if heading:
+            out.append(heading + ":")
+        out += [f"  {c:<{width}}{what}" for c, what in rows]
+    return out
 
 
 # --- LOCAL MLX SERVER ---
@@ -197,14 +272,24 @@ def is_local(base_url):
 MLX_URL = f"http://127.0.0.1:{MLX_PORT}/v1"
 
 
+def is_encoder(config):
+    """Whether config.json at `config` is a text encoder (memory's), not a chat model."""
+    try:
+        with open(config) as f:
+            c = json.load(f)
+        return c.get("chitchat") == "embedder" or "embed" in str(c.get("model_type", ""))
+    except (OSError, ValueError):
+        return False
+
+
 def local_models():
-    """Short names of the MLX models under MLX_MODELS_ROOT: 'repo', or
+    """Short names of the MLX chat models under MLX_MODELS_ROOT: 'repo', or
     'publisher/repo' where two publishers have the same repo."""
     dirs = sorted(
         os.path.relpath(os.path.dirname(c), MLX_MODELS_ROOT)
         for c in glob.glob(os.path.join(MLX_MODELS_ROOT, "*", "config.json"))
         + glob.glob(os.path.join(MLX_MODELS_ROOT, "*", "*", "config.json"))
-        if glob.glob(os.path.join(os.path.dirname(c), "*.safetensors"))
+        if glob.glob(os.path.join(os.path.dirname(c), "*.safetensors")) and not is_encoder(c)
     )
     repos = [os.path.basename(d) for d in dirs]
     return sorted((r if repos.count(r) == 1 else d for d, r in zip(dirs, repos)), key=str.lower)
@@ -269,7 +354,8 @@ def start_mlx(name=None, notify=lambda text: None, wait=lambda: None):
                    "--chat-template-args", template_args]
     else:
         command = [mlx_python(), os.path.join(HERE, "chitchat_serve.py"), *where,
-                   "--idle", f"{MLX_IDLE:g}", "--chat-template-args", template_args]
+                   "--idle", f"{MLX_IDLE:g}", "--chat-template-args", template_args,
+                   "--embed-model", encoder_dir()]
     log = private_open(MLX_LOG)
     proc = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -300,6 +386,11 @@ def start_mlx(name=None, notify=lambda text: None, wait=lambda: None):
         raise
     stop_mlx(proc)
     raise RuntimeError(f"MLX server not ready after 300s, see {MLX_LOG}")
+
+
+def encoder_dir():
+    """Where memory's text encoder is, or would be once fetched."""
+    return find_model_dir(EMBED_MODEL) or os.path.join(MLX_MODELS_ROOT, EMBED_MODEL)
 
 
 def shared_server():
@@ -514,6 +605,16 @@ class Backend:
     @property
     def label(self):
         return os.path.basename(self.mlx.rstrip("/")) if self.mlx else self.model
+
+    @property
+    def local(self):
+        """Whether the model runs on this Mac (so memory can be used with it)."""
+        return bool(self.mlx) or is_local(BASE_URL)
+
+    @property
+    def encoder_url(self):
+        """Where memory's text encoder is served: chitchat's own MLX server."""
+        return MLX_URL if self.mlx and MLX_SERVER != "mlx_lm" else None
 
     def open(self):
         """The model from the config: MLX_MODEL if set, else MODEL_NAME on
@@ -734,7 +835,7 @@ class Backend:
 
 # --- STORAGE ---
 def init_db():
-    """Create threads table if it doesn't exist."""
+    """Create the tables if they don't exist (threads, and memory's)."""
     folder = os.path.dirname(DB_FILE)
     if os.path.abspath(folder) == os.path.abspath(DATA_DIR):
         private_dir(folder)  # ours; not a folder of yours that holds an older db
@@ -748,23 +849,27 @@ def init_db():
                      summary TEXT,
                      buffer TEXT,
                      updated TEXT)""")
+    # auto: the name was made by chitchat (from the first message, then a title)
+    if "auto" not in [r[1] for r in conn.execute("PRAGMA table_info(threads)")]:
+        conn.execute("ALTER TABLE threads ADD COLUMN auto INTEGER DEFAULT 0")
+    memory.tables(conn)
     conn.commit()
     conn.close()
 
 
-def save_thread(thread_id, name, summary, buffer):
+def save_thread(thread_id, name, summary, buffer, auto=False):
     """Save or update a thread."""
     conn = sqlite3.connect(DB_FILE)
     if thread_id is None:
         conn.execute(
-            "INSERT INTO threads (name, summary, buffer, updated) VALUES (?, ?, ?, ?)",
-            (name, summary, json.dumps(buffer), datetime.now().isoformat()),
+            "INSERT INTO threads (name, summary, buffer, updated, auto) VALUES (?, ?, ?, ?, ?)",
+            (name, summary, json.dumps(buffer), datetime.now().isoformat(), int(auto)),
         )
         thread_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     else:
         conn.execute(
-            "UPDATE threads SET summary=?, buffer=?, updated=? WHERE id=?",
-            (summary, json.dumps(buffer), datetime.now().isoformat(), thread_id),
+            "UPDATE threads SET name=?, summary=?, buffer=?, updated=?, auto=? WHERE id=?",
+            (name, summary, json.dumps(buffer), datetime.now().isoformat(), int(auto), thread_id),
         )
     conn.commit()
     conn.close()
@@ -772,15 +877,15 @@ def save_thread(thread_id, name, summary, buffer):
 
 
 def load_thread(thread_id):
-    """Load a thread by ID."""
+    """Load a thread by ID: (name, summary, buffer, auto)."""
     conn = sqlite3.connect(DB_FILE)
     row = conn.execute(
-        "SELECT name, summary, buffer FROM threads WHERE id=?", (thread_id,)
+        "SELECT name, summary, buffer, auto FROM threads WHERE id=?", (thread_id,)
     ).fetchone()
     conn.close()
     if row:
-        return row[0], row[1], json.loads(row[2])
-    return None, EMPTY, []
+        return row[0], row[1], json.loads(row[2]), bool(row[3])
+    return None, EMPTY, [], False
 
 
 def list_threads():
@@ -793,26 +898,67 @@ def list_threads():
     return rows
 
 
+def threads_to_search():
+    """Every thread as (id, updated, text), the text being its name, summary
+    and your messages: what /resume <words> compares with."""
+    conn = sqlite3.connect(DB_FILE)
+    rows = conn.execute("SELECT id, updated, name, summary, buffer FROM threads").fetchall()
+    conn.close()
+    out = []
+    for tid, updated, name, summary, buffer in rows:
+        said = [plain(m["content"]) for m in json.loads(buffer or "[]")
+                if m.get("role") == "user"]
+        text = "\n".join([name or "", "" if summary == EMPTY else summary or "", *said])
+        out.append((tid, updated, text[:2000]))
+    return out
+
+
 def delete_thread(thread_id):
     """Delete a thread by ID."""
     conn = sqlite3.connect(DB_FILE)
     deleted = conn.execute("DELETE FROM threads WHERE id=?", (thread_id,)).rowcount
+    conn.execute("DELETE FROM thread_vecs WHERE thread_id=?", (thread_id,))
     conn.commit()
     conn.close()
     return deleted > 0
 
 
+FILE_BLOCK = re.compile(r"<file>\n.*?\n</file>\n\n", re.S)
+
+
+def plain(text):
+    """A message as you typed it: without the memories or the file sent with it."""
+    return FILE_BLOCK.sub("", memory.strip_block(text))
+
+
+def auto_name(text):
+    """A thread's name from its first message, until it gets a title."""
+    line = next((s.strip() for s in text.splitlines() if s.strip()), "Chat")
+    return line if len(line) <= 60 else line[:57].rstrip() + "..."
+
+
 # --- CONVERSATION ---
 class Chat:
-    """One conversation: recent messages plus a running summary of older ones."""
+    """One conversation: recent messages, a running summary of older ones, and
+    long-term memory. With memory on or light, every conversation is saved
+    (/resume brings one back); with it off, only those started with /new."""
 
-    def __init__(self, backend, system_prompt="You are a helpful assistant."):
+    def __init__(self, backend, system_prompt="You are a helpful assistant.",
+                 memory_mode=None, keep=True):
         self.backend = backend
         self.system_prompt = system_prompt
+        self.keep = keep  # False for one-shot questions: nothing is saved
+        self.memory = memory.Memory(DB_FILE, memory_mode or MEMORY)
         self.thread_id = None
         self.name = None
+        self.auto = False
         self.summary = EMPTY
         self.buffer: list[ChatCompletionMessageParam] = []
+        self.recalled = set()  # memories already brought up in this thread
+        self.to_learn = None   # (assistant, you, reply) when you corrected it
+        self.views = {}        # id(message): what the model knows of your file after it
+        self.folded_to = 0     # the conversation's size after it was last compacted
+        self.lessons = None    # the lessons as this conversation began (see lessons_block)
 
     @property
     def client(self):
@@ -822,14 +968,70 @@ class Chat:
     def model(self):
         return self.backend.model
 
+    @property
+    def remembering(self):
+        """Whether memory is used with this model (it stays on your Mac unless
+        MEMORY_CLOUD=on)."""
+        return (self.memory.mode != "off" and (self.backend.local or MEMORY_CLOUD)
+                and os.path.exists(DB_FILE))
+
+    def warm(self):
+        """Load the text encoder in the background, so the first message doesn't wait."""
+        if self.remembering and self.memory.mode == "on" and self.keep:
+            self.memory.use_encoder(self.backend.encoder_url)
+            if self.memory.encoder and server_up(self.memory.encoder.url):
+                threading.Thread(target=self.memory.warm, daemon=True).start()
+
+    def lessons_block(self):
+        """The lessons for the system prompt. They're read once per conversation
+        (and again when it's compacted, or you add one), so learning one mid-chat
+        doesn't change the system prompt and make the server read it all again.
+        The model has just been corrected anyway."""
+        if self.lessons is None:
+            self.lessons = self.memory.lessons_block() if self.remembering else ""
+        return self.lessons
+
     def reset(self, name=None):
-        self.thread_id, self.name = None, name
+        self.thread_id, self.name, self.auto = None, name, False
         self.summary, self.buffer = EMPTY, []
+        self.recalled, self.to_learn = set(), None
+        self.views, self.lessons, self.folded_to = {}, None, 0
+
+    def known_view(self):
+        """What the model last saw of your file, as the caller described it
+        (see stream's `view`), or None."""
+        for m in reversed(self.buffer):
+            if id(m) in self.views:
+                return self.views[id(m)]
+        return None
 
     def save(self):
-        """Saved threads are those started with /new or loaded with /load."""
-        if self.thread_id or self.name:
-            self.thread_id = save_thread(self.thread_id, self.name, self.summary, self.buffer)
+        """Save the thread: any with memory on or light, else only those started
+        with /new or loaded with /load."""
+        if not self.keep or not (self.buffer or self.thread_id):
+            return
+        if self.memory.mode == "off" and (self.auto or not self.name):
+            return
+        if not self.name:
+            first = next((m["content"] for m in self.buffer if m["role"] == "user"), "")
+            self.name, self.auto = auto_name(plain(first)), True
+        self.thread_id = save_thread(self.thread_id, self.name, self.summary, self.buffer, self.auto)
+
+    def open_thread(self, tid):
+        """Switch to thread `tid`. Returns a list of (level, text)."""
+        name, summary, buffer, auto = load_thread(tid)
+        if not name:
+            return [("error", "Thread not found.")]
+        self.save()
+        self.reset(name)
+        self.thread_id, self.auto = tid, auto
+        self.summary, self.buffer = summary, buffer
+        last = next((plain(m["content"]) for m in reversed(buffer)
+                     if m["role"] == "user"), "")
+        out = [("ok", f"Loaded [{tid}] {name}")]
+        if last and auto_name(last) != name:
+            out.append(("info", f"Last you said: {auto_name(last)}"))
+        return out
 
     def as_markdown(self):
         """The current thread as Markdown: summary of older messages, then recent ones."""
@@ -837,7 +1039,7 @@ class Chat:
         if self.summary != EMPTY:
             parts.append(f"## Earlier (summary)\n\n{self.summary}")
         for m in self.buffer:
-            parts.append(f"## {m['role'].title()}\n\n{m['content']}")
+            parts.append(f"## {m['role'].title()}\n\n{plain(m['content'])}")
         return "\n\n".join(parts) + "\n"
 
     def command(self, line):
@@ -847,7 +1049,7 @@ class Chat:
         cmd, arg = cmd.lower(), arg.strip()
 
         if cmd in ("/help", "/?"):
-            return [("info", COMMANDS)]
+            return [("info", line) for line in help_lines()]
 
         try:
             out = self.backend.command(cmd, arg)
@@ -872,23 +1074,23 @@ class Chat:
                 if self.thread_id == tid:
                     self.reset()
                 return [("warn", f"Thread {tid} deleted.")]
-            name, summary, buffer = load_thread(tid)
-            if not name:
-                return [("error", "Thread not found.")]
-            self.save()
-            self.thread_id, self.name = tid, name
-            self.summary, self.buffer = summary, buffer
-            return [("ok", f"Loaded: {self.name}")]
+            return self.open_thread(tid)
+
+        if cmd == "/resume":
+            return self.resume(arg)
 
         if cmd == "/list":
             threads = list_threads()
             if not threads:
                 return [("info", "No threads saved.")]
+            shown = threads if arg == "all" else threads[:20]
+            more = ([("info", f"  ...and {len(threads) - 20} more: /list all")]
+                    if len(threads) > len(shown) else [])
             return [("info", "Threads:")] + [
                 ("info", f" {'*' if tid == self.thread_id else ' '}[{tid}] {name}"
                          f"  (updated: {updated[:16]})")
-                for tid, name, updated in threads
-            ]
+                for tid, name, updated in shown
+            ] + more
 
         if cmd == "/history":
             if self.buffer or self.summary != EMPTY:
@@ -906,36 +1108,151 @@ class Chat:
 
         if cmd == "/clear":
             # A saved thread is kept as it was; the fresh start is saved too,
-            # as a new thread with the same name.
-            old_id, name = self.thread_id, self.name
+            # as a new thread with the same name (or a new name of its own).
+            old_id, name = self.thread_id, None if self.auto else self.name
             self.save()
             self.reset(name)
+            kept = " What chitchat remembers (/memories) is kept."
             if old_id:
-                return [("warn", f"Memory cleared. [{old_id}] {name} is kept as it was;"
-                                 " from here on is saved as a new thread with the same name.")]
-            return [("warn", "Memory cleared.")]
+                return [("warn", f"Started afresh. [{old_id}] {self.name or 'That thread'} is kept"
+                                 " as it was; from here on is saved as a new thread." + kept)]
+            return [("warn", "Started afresh." + kept)]
 
-        return [("warn", f"Unknown command. {COMMANDS}")]
+        if cmd in ("/remember", "/lesson", "/memories", "/forget", "/memory"):
+            return self.memory_command(cmd, arg)
 
-    def stream(self, user_text, context=""):
-        """Yield the reply in pieces. `context` is added to the system prompt for
-        this turn only, so it isn't stored or summarised. The exchange is kept
-        only if the reply completes; close the generator to abandon it."""
-        self.buffer.append({"role": "user", "content": user_text})
-        payload: list[ChatCompletionMessageParam] = [
-            {"role": "system",
-             "content": f"{self.system_prompt}{context}\n\nKey facts from past: {self.summary}"}
-        ] + self.buffer
+        return [("warn", f"Unknown command {cmd}; /help lists them.")]
+
+    def resume(self, words):
+        """/resume: back to your last thread, or the one that best matches `words`."""
+        others = [t for t in list_threads() if t[0] != self.thread_id]
+        if not others:
+            return [("info", "No other threads saved yet.")]
+        if not words:
+            return self.open_thread(others[0][0])
+        self.memory.use_encoder(self.backend.encoder_url)
+        names = {tid: name for tid, name, _ in others}
+        tid, near = self.memory.find_thread(words, [t for t in threads_to_search() if t[0] in names])
+        near = ", ".join(f"[{t}] {names[t]}" for t in near)
+        if tid is None:
+            return [("info", f"No thread clearly matches “{words}”"
+                             + (f". The closest: {near} (/load <id>)." if near else "; /list shows them all."))]
+        out = self.open_thread(tid)
+        if near:
+            out.append(("info", f"Or perhaps {near} (/load <id>)."))
+        return out
+
+    def memory_command(self, cmd, arg):
+        mem = self.memory
+        if cmd == "/memory":
+            if arg in memory.MODES:
+                mem.mode, self.lessons = arg, None
+                return [("ok", {
+                    "on": "Memory on: lessons apply, relevant facts come back, and new ones are learned.",
+                    "light": "Memory light: lessons apply; nothing is searched or learned.",
+                    "off": "Memory off: none is used, and this conversation isn't saved from here on.",
+                }[arg])]
+            if arg:
+                return [("warn", "Usage: /memory [on|light|off]")]
+            lessons, facts = mem.counts()
+            out = [("info", f"Memory: {mem.mode}. {lessons} lesson{'s' * (lessons != 1)}, "
+                            f"{facts} fact{'s' * (facts != 1)} (/memories lists them).")]
+            if mem.mode != "off" and not self.remembering:
+                out.append(("info", f"Not used with {self.backend.label} on {BASE_URL}, so what it"
+                                    " knows stays on your Mac. MEMORY_CLOUD=on allows it."))
+            elif mem.mode == "on":
+                mem.use_encoder(self.backend.encoder_url)
+                if mem.encoder and mem.embed(["status"], "query") is not None:
+                    out.append(("info", f"Facts are found by meaning ({mem.encoder.model})."))
+                else:
+                    out.append(("info", f"Facts are found by the words they share: {mem.why_not}."))
+            return out
+
+        if cmd in ("/remember", "/lesson"):
+            if not arg:
+                return [("warn", "Usage: /remember <a fact about you or your work>, or"
+                                 " /lesson <how you want things done>")]
+            if mem.mode == "off":
+                return [("warn", "Memory is off, so nothing's kept: /memory on (or light) first.")]
+            mem.use_encoder(self.backend.encoder_url)
+            mid, how = mem.remember(arg, "fact" if cmd == "/remember" else "lesson", self.thread_id)
+            if cmd == "/lesson":
+                self.lessons = None  # you asked for it: it applies from your next message
+            what = "Remembered" if cmd == "/remember" else "Lesson noted"
+            return [("ok", f"{what} [{mid}]" + (", in place of a similar one" if how == "replaced" else "")
+                           + (": it comes up when it's relevant." if cmd == "/remember"
+                              else ": it applies in every chat."))]
+
+        if cmd == "/forget":
+            try:
+                mid = int(arg)
+            except ValueError:
+                return [("warn", "Usage: /forget <id> (/memories shows them)")]
+            if mem.forget(mid):
+                self.lessons = None
+                return [("ok", f"Forgotten [{mid}].")]
+            return [("error", f"No memory {mid}; /memories shows them.")]
+
+        rows = mem.listing(arg)
+        if not rows:
+            return [("info", "Nothing remembered yet. /remember and /lesson add to it, and with"
+                             " memory on it learns as you chat." if not arg
+                     else f"Nothing remembered about “{arg}”.")]
+        out = []
+        for kind, title in (("lesson", "Lessons, followed in every chat:"),
+                            ("fact", "Facts, brought up when they're relevant:")):
+            some = [r for r in rows if r[1] == kind]
+            if some:
+                out.append(("info", title))
+                out += [("info", f"  [{mid}] {text}") for mid, _, text in some[:60]]
+                if len(some) > 60:
+                    out.append(("info", f"  ...and {len(some) - 60} more: /memories <words> narrows it."))
+        return out + [("info", "/forget <id> removes one.")]
+
+    def stream(self, user_text, note="", said=None, view=None):
+        """Yield the reply in pieces. `note` goes before your message (the file
+        you're editing, in a <file> block); `view` is what the model then knows
+        of that file (known_view returns it, and compact carries it on). `said`
+        is what you typed, if user_text adds more (a selection, say): memory
+        uses it. The exchange is kept only if the reply completes; close the
+        generator to abandon it.
+
+        Everything that changes goes into the messages, which are only ever
+        added to: the server keeps the conversation so far, and only has to
+        read what's new (see chitchat_serve.py)."""
+        said = said if said is not None else user_text
+        hits = []
+        if self.remembering:
+            self.memory.use_encoder(self.backend.encoder_url)
+            hits = self.memory.recall(said, self.recalled)
+        self.recalled |= {i for i, _ in hits}
+        # Memories go at the start of your message, and stay in the history,
+        # so the start of the conversation (which the server keeps) never changes.
+        before = self.buffer[-1]["content"] if self.buffer and self.buffer[-1]["role"] == "assistant" else ""
+        asked = {"role": "user", "content": memory.block([t for _, t in hits]) + note + user_text}
+        self.buffer.append(asked)
+        if view is not None:
+            self.views[id(asked)] = view
         try:
             text = ""
-            for piece in self.stream_once(payload):
+            for piece in self.stream_once(self.payload(self.buffer)):
                 text += piece
                 yield piece
         except BaseException:
             self.buffer.pop()  # don't keep a question that never got an answer
+            self.views.pop(id(asked), None)
             raise
         self.buffer.append({"role": "assistant", "content": text})
+        if self.remembering and self.memory.mode == "on" and self.keep and memory.CORRECTION.match(said):
+            self.to_learn = (before, said, text)
         self.save()
+
+    def payload(self, messages) -> list[ChatCompletionMessageParam]:
+        """The system prompt, then `messages`. The system prompt only changes
+        when the conversation is compacted."""
+        return [{"role": "system",
+                 "content": f"{self.system_prompt}{self.lessons_block()}"
+                            f"\n\nKey facts from past: {self.summary}"}] + list(messages)
 
     def stream_once(self, messages):
         """Yield the reply to `messages` in pieces, without keeping anything in
@@ -950,41 +1267,162 @@ class Chat:
         finally:
             response.close()  # stops generation on the server if we bail early
 
+    def ask(self, system, user):
+        """One quick, non-streamed answer, for memory's housekeeping."""
+        response = self.client.chat.completions.create(
+            model=self.model, temperature=0,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+        return response.choices[0].message.content or ""
+
     def recent(self, limit=6000):
         """The latest messages as plain text, newest kept, up to `limit` characters."""
         parts, used = [], 0
         for m in reversed(self.buffer):
-            part = f"{m['role'].title()}: {m['content']}"
+            part = f"{m['role'].title()}: {plain(m['content'])}"
             if used + len(part) > limit:
                 break
             parts.append(part)
             used += len(part)
         return "\n\n".join(reversed(parts))
 
+    def size(self):
+        return sum(len(m["content"]) for m in self.buffer)
+
     def needs_compact(self):
-        return len(self.buffer) >= SUMMARIZE_THRESHOLD
+        """Over HISTORY_CHARS, and grown by a quarter of it since last time (a
+        big file can keep it over: then it waits for more to fold away)."""
+        return (len(self.buffer) >= 4 and self.size() > HISTORY_CHARS
+                and self.size() > self.folded_to + HISTORY_CHARS / 4)
+
+    def after_reply(self):
+        """Memory's housekeeping after a reply: learn from a correction, fold old
+        messages into the summary (and learn from them). Returns what's worth
+        saying, as a list of (level, text)."""
+        out = []
+        if self.to_learn:
+            out += self.learn(*self.to_learn)
+            self.to_learn = None
+        if self.needs_compact():
+            out += self.compact()
+            self.prewarm()
+        out += self.memory.notices
+        self.memory.notices = []
+        return out
+
+    def carry_view(self, old, kept):
+        """The file the model saw in the messages being folded away goes with
+        the first one kept, as the model knew it then, so the diffs after it
+        still make sense."""
+        carried = next((self.views[id(m)] for m in reversed(old) if id(m) in self.views), None)
+        for m in old:
+            self.views.pop(id(m), None)
+        if not carried or not kept:
+            return
+        first = kept[0]
+        own = self.views.get(id(first))
+        if own is not None and own.full:
+            return  # it has the whole file already
+        head = memory.BLOCK.match(first["content"])
+        at = head.end() if head else 0
+        first["content"] = first["content"][:at] + carried.render() + first["content"][at:]
+        if own is None:
+            self.views[id(first)] = carried
+
+    def prewarm(self):
+        """After compacting, have chitchat's MLX server read the new start of the
+        conversation now, in the background, rather than with your next message.
+        It reads up to your last message: the reply after it is laid out
+        differently once it's no longer the last one."""
+        if not self.backend.encoder_url or not self.keep:
+            return
+        asked = [i for i, m in enumerate(self.buffer) if m["role"] == "user"]
+        if not asked:
+            return
+        messages = self.payload(self.buffer[:asked[-1] + 1])
+
+        def read():
+            try:
+                self.client.chat.completions.create(model=self.model, messages=messages,
+                                                    max_tokens=1, temperature=0)
+            except Exception:
+                pass  # it was only to save time later
+        self.warming = threading.Thread(target=read, daemon=True)
+        self.warming.start()
+
+    def learn(self, before, said, reply):
+        """You corrected the assistant, or said how you like things: keep it as a lesson."""
+        talk = (f"Assistant said:\n{plain(before)[-1500:]}\n\n" if before else "")
+        talk += f"User said:\n{said}\n\nAssistant replied:\n{reply[:800]}"
+        try:
+            lesson = self.ask(memory.LEARN_PROMPT, talk).strip().strip('"')
+        except Exception:
+            return []
+        if not lesson or lesson.upper().startswith("NONE") or len(lesson) > 300:
+            return []
+        mid, _ = self.memory.remember(lesson, "lesson", self.thread_id, source="correction")
+        return [("ok", f"Noted for next time [{mid}]: {lesson} (/forget {mid} if not)")]
 
     def compact(self):
-        """Fold the oldest messages into the running summary so no facts are lost."""
-        old = self.buffer[:4]
-        combined = "\n".join(f"{m['role']}: {m['content']}" for m in old)
+        """Fold the oldest messages into the running summary so no facts are
+        lost; with memory on, also pick out facts and lessons to keep, and a
+        title. Returns a list of (level, text)."""
+        # Fold whole exchanges, oldest first, until what's left (with the file,
+        # which goes with it) is at most half of HISTORY_CHARS; keep the last.
+        k = 2
+        while k < len(self.buffer) - 2:
+            view = next((self.views[id(m)] for m in reversed(self.buffer[:k]) if id(m) in self.views), None)
+            left = sum(len(m["content"]) for m in self.buffer[k:]) + (len(view.render()) if view else 0)
+            if left <= HISTORY_CHARS / 2:
+                break
+            k += 2
+        old = self.buffer[:k]
+        combined = "\n".join(f"{m['role']}: {plain(m['content'])}" for m in old)
+        mining = self.remembering and self.memory.mode == "on" and self.keep
+        system = ("Merge the existing summary and the new messages into "
+                  "concise bullet points of facts.")
+        user = f"Existing summary:\n{self.summary}\n\nNew messages:\n{combined}"
+        if mining:
+            system = memory.MINE_PROMPT
+            known = self.memory.lessons() + self.memory.texts(self.recalled)
+            if known:
+                user += ("\n\nAlready remembered (don't repeat these under FACTS or LESSONS):\n"
+                         + "\n".join(f"- {t}" for t in known)[:3000])
         # Drop the messages only once their summary is in, so an error or
         # Ctrl-C here loses nothing; we just try again after the next reply.
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
-                messages=[
-                    {"role": "system",
-                     "content": "Merge the existing summary and the new messages into "
-                                "concise bullet points of facts."},
-                    {"role": "user",
-                     "content": f"Existing summary:\n{self.summary}\n\nNew messages:\n{combined}"},
-                ],
-                temperature=MODEL_TEMP,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                temperature=MODEL_TEMP if not mining else 0.2,
             )
             summary = response.choices[0].message.content
         except Exception:
-            return  # keep what we had rather than losing it
-        if summary:
-            self.summary, self.buffer = summary, self.buffer[len(old):]
-            self.save()
+            return []  # keep what we had rather than losing it
+        if not summary:
+            return []
+        found = memory.parse_mined(summary) if mining else None
+        if found:
+            summary = found["summary"]
+        self.carry_view(old, self.buffer[len(old):])
+        self.summary, self.buffer = summary, self.buffer[len(old):]
+        self.folded_to = self.size()
+        self.lessons = None  # the system prompt changes now anyway
+        out = []
+        if found:
+            kept = {"fact": 0, "lesson": 0}
+            for kind in ("fact", "lesson"):
+                for text in found[kind + "s"]:
+                    try:
+                        mid, how = self.memory.remember(text, kind, self.thread_id, source="summary")
+                    except ValueError:
+                        continue
+                    kept[kind] += how != "kept"
+                    if kind == "fact":
+                        self.recalled.add(mid)  # it's in the summary, so no need to bring it up
+            if self.auto and found["title"]:
+                self.name = found["title"]
+            said = [f"{n} {k}{'s' * (n != 1)}" for k, n in kept.items() if n]
+            if said:
+                out.append(("info", "Remembered " + " and ".join(said) + " from this chat (/memories)."))
+        self.save()
+        return out

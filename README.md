@@ -2,7 +2,7 @@
 
 A chat bar for Vim that can see the file you're working on, and a small, friendly chat for your terminal, for quick questions.
 
-Use a model on your own Mac (MLX), any OpenAI-compatible server such as Ollama, or a cloud service such as OpenRouter. Replies stream in as formatted Markdown, and conversations can be saved and picked up later.
+Use a model on your own Mac (MLX), any OpenAI-compatible server such as Ollama, or a cloud service such as OpenRouter. Replies stream in as formatted Markdown. Conversations are saved for you to pick up later, and chitchat remembers what you teach it.
 
 Made for macOS and Python 3.12+.
 
@@ -11,7 +11,7 @@ Made for macOS and Python 3.12+.
 ```sh
 git clone git@github.com:jimm-uk/chitchat.git ~/Projects/chitchat
 cd ~/Projects/chitchat
-./install.sh            # add --mlx for models on your Mac
+./install.sh            # add --mlx for models on your Mac, --memory to find memories by meaning
 ```
 
 The installer sets up a Python environment, a `chitchat` command and the Vim plugin. It's safe to run again after a `git pull`. Packages are pinned to the versions tested together; `./install.sh --update` moves them to the latest releases, so check `git diff` and give it a try before committing. Then type `chitchat`, ask a question and press Enter. Commands start with `/`. If you forget one, `/help` lists them all.
@@ -30,7 +30,7 @@ Everything personal stays out of the repo:
 | | |
 |---|---|
 | `~/.config/chitchat/config.env` | your settings |
-| `~/.local/share/chitchat/chitchat.db` | saved conversations |
+| `~/.local/share/chitchat/chitchat.db` | conversations, and what chitchat remembers |
 | `~/.local/state/chitchat/` | server logs |
 | your Mac's Keychain | API keys |
 
@@ -79,7 +79,7 @@ Found an old `API_KEY` line in a config file? chitchat won't use it. Next time y
 
 ## In Vim
 
-A chat bar opens along the bottom of the window. With every message, the model sees the file you're editing (with line numbers), so it can explain, review or fix it with you. Files that may hold secrets, such as `.env`, keys or anything in `~/.ssh`, are never sent whole; select lines to share just those.
+A chat bar opens along the bottom of the window. With every message, the model sees the file you're editing (with line numbers), so it can explain, review or fix it with you. The file goes whole with your first message, then only what's changed, so the server never has to read the whole conversation again: in my tests, replies kept starting within about a second as I moved about and edited, where before each one waited 6 to 13 seconds. Files that may hold secrets, such as `.env`, keys or anything in `~/.ssh`, are never sent whole; select lines to share just those.
 
 `install.sh` sets it up for you. You need Vim 8.2 or later (not Neovim), and Vim 9 for the hints beside code blocks.
 
@@ -121,6 +121,31 @@ It knows what you've been discussing in the bar, so "do what you suggested" work
 
 `:help chitchat` has the full guide, including settings for your `.vimrc`.
 
+## It remembers
+
+chitchat keeps two kinds of memory, both in `chitchat.db`:
+
+| | |
+|---|---|
+| **Lessons** | how you like things done, and corrections you've made ("on macOS, use `sed -i ''`"). They apply in every chat. |
+| **Facts** | about you and your work: your NAS backs up at 02:00, the Northwind quote is due on 5 December. They come back when what you ask is related. |
+
+It learns as you go. Correct it ("no, macOS has no `timeout`") and it notes a lesson for your next conversations, telling you its number in case it got it wrong. As a long conversation is summarised, it picks out the facts worth keeping, and gives the conversation a title. You can also tell it directly with `/remember` and `/lesson`. `/memories` shows all it knows, and `/forget <id>` removes one.
+
+Facts are found by meaning, so "when do my backups run?" finds the NAS. That takes a small text encoder beside your model, fetched once with `./install.sh --memory`: 1.2 GB downloads, 290 MB is kept in `~/models`, and nothing is left behind in caches. It uses about 290 MB of memory while the model is loaded. In my tests it added no time you'd notice to a turn (each search takes about 20 ms). Without it, for example with Ollama, facts are matched by the words they share.
+
+Every conversation is saved, so `/resume` takes you back to your last one, and `/resume the vim colours one` finds a conversation by what it was about.
+
+**Want less?**
+
+| | |
+|---|---|
+| `/memory light` · `chitchat --light` | lessons only: nothing is searched or learned, and no text encoder |
+| `/memory off` · `chitchat --no-memory` | no memory at all, and the conversation isn't saved |
+| `MEMORY=light` in `config.env`, or `let g:chitchat_memory = 'light'` | the same, every time |
+
+Memory is only used with models on your Mac: with a cloud model, nothing it knows is sent unless you set `MEMORY_CLOUD=on`. Quick questions from the shell use it, but never add to it.
+
 ## Command glossary
 
 Everything in one place. In Vim, run a `/` command in the bar or from any window with `:CC /…`.
@@ -135,14 +160,18 @@ Everything in one place. In Vim, run a `/` command in the bar or from any window
 | `/server start [name]` · `/server stop` | start it, optionally with a new model; stop it and free its memory |
 | `/key` | save an API key, typed hidden |
 | `/key status` · `/key forget` | which key is in use (last four characters); remove it |
-| `/new <name>` | start a conversation that's saved |
-| `/list` · `/load <id>` · `/rm <id>` | see, resume or delete saved conversations |
+| `/resume [words]` | back to your last conversation, or the one about `words` |
+| `/new <name>` | start a new conversation, with a name of your own |
+| `/list [all]` · `/load <id>` · `/rm <id>` | see (the latest 20, or all), resume or delete conversations |
 | `/history` · `/export [file]` | show the conversation, or save it as Markdown |
 | `/clear` | start afresh (a saved conversation is kept as it was) |
+| `/remember <fact>` · `/lesson <how>` | tell it something to keep: a fact, or how you want things done |
+| `/memories [words]` · `/forget <id>` | what it remembers (or just what mentions `words`); remove one |
+| `/memory [on\|light\|off]` | how much memory is used, and how facts are found |
 | `/help` | list the commands |
 | `/quit` | save and leave (Ctrl-D in the terminal) |
 
-Conversations started with `/new` or `/load` are saved as you go. Long ones are summarised along the way, so the model keeps track.
+Conversations are saved as you go, unless memory is off (then only those started with `/new` are). Long ones are summarised along the way, so the model keeps track.
 
 **In the Vim bar only:**
 
@@ -188,6 +217,7 @@ Conversations started with `/new` or `/load` are saved as you go. Long ones are 
 | | |
 |---|---|
 | `chitchat` | chat in the terminal |
+| `chitchat --light` · `--no-memory` | the same, with less memory or none (also for questions) |
 | `chitchat "question"` | ask once, print the answer and exit |
 | `… \| chitchat [question]` | ask about what's piped in |
 
@@ -199,14 +229,17 @@ Settings for your `.vimrc` are under `:help chitchat-options`; everything else g
 - **A model or server won't start**: the end of its log in `~/.local/state/chitchat/` usually says why.
 - **"Not authorised" from a cloud service**: `/key status` shows which key is in use. `/key` replaces it.
 - **The Vim bar can't start**: run `./install.sh` again, or set `g:chitchat_python` to a Python with the requirements.
+- **"Memory is matching words, not meaning"**: the text encoder isn't there yet. `./install.sh --memory` fetches it.
 
 After changing the core or the terminal tool, `.venv/bin/python -m unittest discover tests` checks that the basics still work, in about a second. It doesn't need a model and doesn't touch your settings or chats.
 
-`config.example.env` lists every setting. How the MLX server handles memory is described at the top of `chitchat_serve.py`.
+`config.example.env` lists every setting. How the MLX server uses your Mac's memory is described at the top of `chitchat_serve.py`, and how chitchat's own memory works at the top of `chitchat_memory.py`.
 
 ## Credits
 
 `mlx_serve.py` comes unchanged from my hush project (`hush_sbx`). chitchat uses it only with `MLX_SERVER=mlx_lm`.
+
+The text encoder in `chitchat_embed.py` is adapted from [mlx-vlm](https://github.com/Blaizzy/mlx-vlm) (MIT), cut down to text. It runs Google's EmbeddingGemma 2, as converted by mlx-community.
 
 ## License
 

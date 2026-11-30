@@ -43,7 +43,7 @@ def answer(msg):
 
 def main():
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    send(type="ready", model="fake", models=[])
+    send(type="ready", model="fake", models=[], memory="light")
     while True:
         # Ctrl-C may come just as a reply ends: like chitchat_vim.py, shrug
         # off an interrupt with nothing to interrupt.
