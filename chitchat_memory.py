@@ -45,7 +45,7 @@ from datetime import datetime
 
 try:
     import numpy as np
-except ImportError:  # only the word-matching search, then
+except ImportError:  # only the word-matching search, then (install.sh adds it)
     np = None
 
 MODES = ("on", "light", "off")
@@ -125,7 +125,7 @@ class Encoder:
 
     def embed(self, texts, kind):
         if np is None:
-            raise Unavailable("numpy isn't installed (./install.sh --mlx adds it)")
+            raise Unavailable("numpy isn't installed (run ./install.sh again to add it)")
         body = json.dumps({"input": texts, "input_type": kind}).encode()
         req = urllib.request.Request(f"{self.url}/embeddings", body,
                                      {"Content-Type": "application/json"})

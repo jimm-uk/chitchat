@@ -139,12 +139,7 @@ def notes():
     return out
 
 EMPTY = "No previous history."
-COMMANDS = (
-    "Commands: /new <name>, /resume [words], /load <id>, /list [all], /rm <id>, /history,"
-    " /export [file], /clear, /remember <fact>, /lesson <rule>, /memories [words],"
-    " /forget <id>, /memory [on|light|off], /model [name], /models [filter],"
-    " /server [start [model]|stop], /key [status|forget], /help, /quit"
-)
+COMMANDS = "/new  /resume  /list  /model  /help for more  /quit"
 # What /help lists, in the terminal and in Vim: (heading, [(command, what it
 # does)]). Rows marked VIM are Vim's own, so the terminal leaves them out.
 VIM = "vim"

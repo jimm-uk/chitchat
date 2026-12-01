@@ -1,6 +1,8 @@
 # chitchat needs Python 3.12+. Exact versions, tested together; install.sh
 # also locks their dependencies with constraints.txt. ./install.sh --update
 # moves them all to the latest releases (then check git diff, and test).
+# numpy: so memory can find facts by meaning
+numpy==2.5.5
 openai==3.57.0
 python-dotenv==1.2.4
 rich==15.0.0

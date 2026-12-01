@@ -20,6 +20,7 @@ License: MIT
 import atexit
 import getpass
 import readline  # noqa: F401  (gives input() line editing and history)
+import select
 import sys
 
 from rich.console import Console
@@ -153,6 +154,26 @@ def reply(chat, text):
         console.print("[cyan]Skipped; it'll try again after the next reply.[/cyan]")
 
 
+def read_message():
+    """One message from the user, however many lines. A pasted block arrives
+    all at once, so lines still waiting on stdin when input() returns belong
+    to the same message; they're read too and kept as one history entry."""
+    start = readline.get_current_history_length()
+    lines = [input(PROMPT)]
+    while select.select([sys.stdin], [], [], 0.05)[0]:
+        try:
+            lines.append(input())
+        except (EOFError, KeyboardInterrupt):
+            break
+    text = "\n".join(lines)
+    if len(lines) > 1:
+        while readline.get_current_history_length() > start:
+            readline.remove_history_item(readline.get_current_history_length() - 1)
+        if text.strip():
+            readline.add_history(text)
+    return text
+
+
 def banner(label, memory="on"):
     """Title on the left, the command hints right-aligned beside it."""
     top = Table.grid(expand=True, padding=(0, 2))
@@ -160,7 +181,7 @@ def banner(label, memory="on"):
     top.add_column(justify="right")
     note = "" if memory == "on" else f", memory {memory}"
     top.add_row(Text(f"--- Chat Started ({label}{note}) ---", style="bold bright_green"),
-                Text(core.COMMANDS, style=INFO))
+                Text(core.COMMANDS, style=INFO, no_wrap=True))
     console.print(top)
 
 
@@ -225,7 +246,7 @@ def main():
 
     while True:
         try:
-            user_input = input(PROMPT).strip()
+            user_input = read_message().strip()
         except (EOFError, KeyboardInterrupt):
             user_input = "/quit"
             print()
