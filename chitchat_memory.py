@@ -43,10 +43,22 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
-try:
-    import numpy as np
-except ImportError:  # only the word-matching search, then (install.sh adds it)
-    np = None
+np = None  # numpy, loaded when meaning is first needed (see numpy_ok)
+
+
+def numpy_ok():
+    """Import numpy on first use, so start-up and runs that never search by
+    meaning (--light, --no-memory, cloud models) don't wait for it. False if
+    it isn't installed: then only the word-matching search."""
+    global np
+    if np is None:
+        try:
+            import numpy
+        except ImportError:
+            return False
+        np = numpy
+    return True
+
 
 MODES = ("on", "light", "off")
 TOP = 3                # facts brought up per message, at most
@@ -124,8 +136,6 @@ class Encoder:
         self.url, self.model, self.threshold = url, None, None
 
     def embed(self, texts, kind):
-        if np is None:
-            raise Unavailable("numpy isn't installed (run ./install.sh again to add it)")
         body = json.dumps({"input": texts, "input_type": kind}).encode()
         req = urllib.request.Request(f"{self.url}/embeddings", body,
                                      {"Content-Type": "application/json"})
@@ -181,6 +191,8 @@ class Memory:
         if self.mode != "on" or not self.encoder or not texts:
             return None
         try:
+            if not numpy_ok():  # every vector starts here, so numpy is loaded for the rest
+                raise Unavailable("numpy isn't installed (run ./install.sh again to add it)")
             v = self.encoder.embed(texts, kind)
             self.why_not = None
             return v

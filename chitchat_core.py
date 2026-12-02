@@ -9,6 +9,8 @@ Author: Jim Morrish
 License: MIT
 """
 
+from __future__ import annotations  # annotations stay unevaluated: openai loads later
+
 import glob
 import importlib.util
 import json
@@ -24,13 +26,30 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from dotenv import dotenv_values, load_dotenv
-from openai import OpenAI
-from openai.types.chat import ChatCompletionMessageParam
 
 import chitchat_memory as memory
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletionMessageParam
+
+
+class Client:
+    """An OpenAI client, made the first time it's used: importing openai takes
+    a noticeable part of start-up, and nothing needs it until a model is asked."""
+
+    def __init__(self, **kw):
+        self.kw, self.real = kw, None
+
+    def __getattr__(self, name):
+        if self.real is None:
+            from openai import OpenAI
+            self.real = OpenAI(**self.kw)
+        return getattr(self.real, name)
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -621,7 +640,7 @@ class Backend:
             # Ask for it by name, so a server that's already up (with another
             # model) switches to it; else whatever the server was started with.
             self.model = folder or "default_model"
-            self.client = OpenAI(base_url=MLX_URL, api_key="mlx")
+            self.client = Client(base_url=MLX_URL, api_key="mlx")
             self.ensure()
         else:
             self.use_api(MODEL_NAME)
@@ -631,7 +650,7 @@ class Backend:
 
     def use_api(self, model):
         self.mlx, self.model = None, model
-        self.client = OpenAI(base_url=BASE_URL, api_key=api_key()[0])
+        self.client = Client(base_url=BASE_URL, api_key=api_key()[0])
 
     def problem(self):
         """What's worth warning about: a local BASE_URL nobody is serving (requests
@@ -710,7 +729,7 @@ class Backend:
             folder = find_model_dir(arg)
             if folder:
                 self.mlx, self.model = folder, folder
-                self.client = OpenAI(base_url=MLX_URL, api_key="mlx")
+                self.client = Client(base_url=MLX_URL, api_key="mlx")
                 up = server_up(MLX_URL)
                 return [("ok", f"Model: {self.label} (local MLX). " + (
                     "It loads on your next message." if up else
@@ -723,7 +742,7 @@ class Backend:
             return out
 
         if cmd == "/models":
-            client = OpenAI(base_url=BASE_URL, api_key=api_key()[0])
+            client = Client(base_url=BASE_URL, api_key=api_key()[0])
             ids = sorted(m.id for m in client.models.list())
             hits = [i for i in ids if arg.lower() in i.lower()]
             more = f" (first 60; narrow with /models <filter>)" if len(hits) > 60 else ""
