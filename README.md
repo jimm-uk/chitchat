@@ -233,6 +233,8 @@ Settings for your `.vimrc` are under `:help chitchat-options`; everything else g
 
 After changing the core or the terminal tool, `.venv/bin/python -m unittest discover tests` checks that the basics still work, in about a second. It doesn't need a model and doesn't touch your settings or chats.
 
+In Kylix, `scripts/test-vms.sh` runs those tests on the macOS and Debian test beds; `scripts/test-vms.sh -model` also asks a small local model a question through MLX on the macOS one.
+
 `config.example.env` lists every setting. How the MLX server uses your Mac's memory is described at the top of `chitchat_serve.py`, and how chitchat's own memory works at the top of `chitchat_memory.py`.
 
 ## Credits
