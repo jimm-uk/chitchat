@@ -9,8 +9,8 @@ Made for macOS and Python 3.12+.
 ## Install
 
 ```sh
-git clone git@github.com:jimm-uk/chitchat.git ~/Projects/chitchat
-cd ~/Projects/chitchat
+git clone git@github.com:jimm-uk/chitchat.git
+cd chitchat
 ./install.sh            # add --mlx for models on your Mac, --memory to find memories by meaning
 ```
 
