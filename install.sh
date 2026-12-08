@@ -171,6 +171,12 @@ if command -v vim >/dev/null 2>&1; then
   LINK=$VIM_PACK/chitchat
   if [ -L "$LINK" ] && [ "$(readlink "$LINK")" = "$ROOT" ]; then
     say "the plugin is already installed"
+  elif [ -L "$LINK" ] && [ ! -e "$LINK" ]; then
+    # A link to a copy that's gone (moved or deleted): point it here instead.
+    OLD_TARGET=$(readlink "$LINK")
+    rm -f "$LINK"
+    ln -s "$ROOT" "$LINK"
+    say "relinked the plugin to this copy ($OLD_TARGET is gone)"
   elif [ -e "$LINK" ] || [ -L "$LINK" ]; then
     say "$LINK already exists and isn't this copy, so it's left alone"
   else
